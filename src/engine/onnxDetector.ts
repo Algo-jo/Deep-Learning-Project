@@ -10,6 +10,7 @@ import type {
 
 export const DEFAULT_ONNX_MODEL_URL =
   'https://huggingface.co/spaces/algojo7/deep-learning-model/resolve/main/best_fixed.onnx';
+
 export const HF_PROXY_MODEL_URL = '/api/model/huggingface';
 
 const CACHE_NAME = 'roadwatch-onnx-models-v1';
@@ -36,7 +37,16 @@ const COCO_CLASSES: Record<number, string> = {
 const VEHICLE_CLASS_IDS = new Set([1, 2, 3, 5, 7]);
 const VEHICLE_LABELS = new Set(['bicycle', 'car', 'motorcycle', 'bus', 'truck']);
 
-const NEGATIVE_TOKENS = ['non', 'no_', 'no-', 'normal', 'safe', 'negative', 'background'];
+const NEGATIVE_TOKENS = [
+  'non', 
+  'no_', 
+  'no-', 
+  'normal', 
+  'safe', 
+  'negative', 
+  'background'
+];
+
 const POSITIVE_TOKENS = [
   'accident',
   'crash',
