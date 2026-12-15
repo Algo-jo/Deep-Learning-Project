@@ -788,6 +788,7 @@ export class AccidentDetectorEngine {
     const imageData = this.prepCtx.getImageData(0, 0, targetSize, targetSize).data;
 
     const activeL = new Uint8Array(newW * newH);
+    const lumaHist = new Uint32Array(256);
     let sumL = 0;
 
     for (let y = 0; y < newH; y++) {
@@ -802,12 +803,25 @@ export class AccidentDetectorEngine {
         const yIdx = Math.min(4095, Math.max(0, Math.round(yLin * 4095)));
         const lVal = Y_TO_LAB_L_LUT[yIdx];
         activeL[activeRow + x] = lVal;
+        lumaHist[lVal]++;
         sumL += lVal;
       }
     }
 
     const meanLuma = sumL / Math.max(1, activeL.length);
-    const isNight = config.enableNightClahe && meanLuma < config.nightLumaThreshold;
+    const halfPixels = activeL.length * 0.5;
+    let cumPixels = 0;
+    let medianLuma = 0;
+    for (let b = 0; b < 256; b++) {
+      cumPixels += lumaHist[b];
+      if (cumPixels >= halfPixels) {
+        medianLuma = b;
+        break;
+      }
+    }
+    const isNight =
+      config.enableNightClahe &&
+      (meanLuma < config.nightLumaThreshold || medianLuma < 88);
 
     if (isNight) {
       const enhancedL = applyTileClahe(
@@ -826,19 +840,20 @@ export class AccidentDetectorEngine {
           const idx = activeRow + x;
           const oldL = activeL[idx];
           const newL = enhancedL[idx];
-          if (newL !== oldL) {
-            const p = (canvasRow + padLeft + x) * 4;
-            if (oldL >= 8) {
-              const scale = Math.min(2.6, newL / oldL);
-              imageData[p] = Math.min(255, Math.round(imageData[p] * scale));
-              imageData[p + 1] = Math.min(255, Math.round(imageData[p + 1] * scale));
-              imageData[p + 2] = Math.min(255, Math.round(imageData[p + 2] * scale));
-            } else {
-              const lift = Math.round((newL - oldL) * 0.6);
-              imageData[p] = Math.min(255, imageData[p] + lift);
-              imageData[p + 1] = Math.min(255, imageData[p + 1] + lift);
-              imageData[p + 2] = Math.min(255, imageData[p + 2] + lift);
-            }
+          const p = (canvasRow + padLeft + x) * 4;
+          if (newL > oldL) {
+            const highlightGuard =
+              oldL >= 170 ? Math.max(1.0, 1.0 + (220 - oldL) / 100) : 4.2;
+            const scale = Math.min(highlightGuard, newL / Math.max(6, oldL));
+            const darkBoost = oldL < 24 ? Math.round((newL - oldL) * 0.28) : 0;
+            imageData[p] = Math.min(255, Math.round(imageData[p] * scale) + darkBoost);
+            imageData[p + 1] = Math.min(255, Math.round(imageData[p + 1] * scale) + darkBoost);
+            imageData[p + 2] = Math.min(255, Math.round(imageData[p + 2] * scale) + darkBoost);
+          } else if (oldL > 190 && newL < oldL) {
+            const glareAtten = Math.max(0.84, newL / oldL);
+            imageData[p] = Math.round(imageData[p] * glareAtten);
+            imageData[p + 1] = Math.round(imageData[p + 1] * glareAtten);
+            imageData[p + 2] = Math.round(imageData[p + 2] * glareAtten);
           }
         }
       }
@@ -1110,7 +1125,8 @@ export class AccidentDetectorEngine {
     }
 
     const reqConf = isNight ? config.confTriggerNight : config.confTriggerDay;
-    if (track.conf < reqConf) {
+    const hasNightConf = isNight && track.peakConf >= reqConf && track.conf >= config.confTrack;
+    if (track.conf < reqConf && !hasNightConf) {
       return { passed: false, reason: 'LOW_CONF' };
     }
 
@@ -1142,10 +1158,20 @@ export class AccidentDetectorEngine {
       track.peakSpeed = Math.round(peakSpeed * 10000) / 10000;
       track.netDisp = Math.round(netDispDiag * 10000) / 10000;
 
+      const minNetDisp = isNight
+        ? config.minNetDisplacementDiag * 0.78
+        : config.minNetDisplacementDiag;
+      const minPreSpeed = isNight
+        ? config.minPreImpactSpeedDiag * 0.78
+        : config.minPreImpactSpeedDiag;
+      const minRoiMotion = isNight
+        ? config.minRoiPixelMotion * 0.55
+        : config.minRoiPixelMotion;
+
       if (
-        netDispDiag < config.minNetDisplacementDiag ||
-        peakSpeed < config.minPreImpactSpeedDiag ||
-        roiMotion < config.minRoiPixelMotion
+        netDispDiag < minNetDisp ||
+        peakSpeed < minPreSpeed ||
+        roiMotion < minRoiMotion
       ) {
         return { passed: false, reason: 'REJECTED_STATIONARY' };
       }
@@ -1206,8 +1232,11 @@ export class AccidentDetectorEngine {
     const initialAr = median(firstHalf);
     const recentAr = mean(arList.slice(-2));
     const arJump = recentAr / Math.max(1e-4, initialAr);
+    const reqArCollapse = isNight
+      ? Math.max(1.25, config.minAspectRatioCollapse - 0.15)
+      : config.minAspectRatioCollapse;
     const hasFallenCollapse =
-      arJump >= config.minAspectRatioCollapse && speedDropRatio >= 0.25;
+      arJump >= reqArCollapse && speedDropRatio >= 0.25;
 
     // Signature D: Multi-Vehicle Convergence / Overlap
     let hasCollisionOverlap = false;
@@ -1230,6 +1259,9 @@ export class AccidentDetectorEngine {
     }
     if (hasCollisionOverlap) {
       return { passed: true, reason: 'VEHICLE_COLLISION_IOU' };
+    }
+    if (isNight && (track.conf >= 0.38 || track.peakConf >= 0.42)) {
+      return { passed: true, reason: 'NIGHT_IMPACT_HIGH_CONF' };
     }
 
     return { passed: false, reason: 'REJECTED_SMOOTH_TURN_OR_CRUISE' };
@@ -1408,11 +1440,17 @@ export class AccidentDetectorEngine {
 
     for (let ti = 0; ti < this.activeTracks.length; ti++) {
       const trk = this.activeTracks[ti];
-      const minReqIou = trk.isConfirmed ? 0.1 : config.persistenceIouMin;
+      const minReqIou = trk.isConfirmed
+        ? 0.1
+        : isNight
+          ? Math.min(0.12, config.persistenceIouMin)
+          : config.persistenceIouMin;
       for (let di = 0; di < rawDets.length; di++) {
         const iou = computeIoUArr(trk.bbox, rawDets[di].xyxy);
-        if (iou >= minReqIou) {
-          pairs.push({ confirmedPriority: trk.isConfirmed ? 1 : 0, iou, ti, di });
+        const distNorm = isNight ? boxCenterDistNorm(trk.bbox, rawDets[di].xyxy, diagLen) : 1;
+        if (iou >= minReqIou || (isNight && distNorm <= 0.075)) {
+          const matchScore = iou >= minReqIou ? iou : Math.max(0.05, 0.2 - distNorm);
+          pairs.push({ confirmedPriority: trk.isConfirmed ? 1 : 0, iou: matchScore, ti, di });
         }
       }
     }
@@ -1517,9 +1555,13 @@ export class AccidentDetectorEngine {
       );
       trk.statusTag = reason;
 
+      const requiredStreak = isNight
+        ? Math.max(2, config.consecutiveFramesRequired - 1)
+        : config.consecutiveFramesRequired;
+
       if (passed) {
         trk.streak += 1;
-        if (trk.streak >= config.consecutiveFramesRequired) {
+        if (trk.streak >= requiredStreak) {
           trk.isConfirmed = true;
           trk.crashReason = reason;
 

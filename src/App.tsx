@@ -22,16 +22,16 @@ const INCIDENTS_STORAGE_KEY = 'roadwatch_incident_logs_v2';
 // Aligned with Traffic_Accident_Video_Analytics_Dynamic_v8.2 (Post-Crash Hold & Re-Attach)
 const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
   enableNightClahe: true,
-  nightLumaThreshold: 95.0,
-  claheClipLimit: 2.6,
+  nightLumaThreshold: 112.0,
+  claheClipLimit: 3.2,
   claheGridSize: [8, 8],
   confTriggerDay: 0.46,
-  confTriggerNight: 0.3,
-  confTrack: 0.16,
+  confTriggerNight: 0.24,
+  confTrack: 0.12,
   iouThreshold: 0.45,
   consecutiveFramesRequired: 3,
-  persistenceIouMin: 0.2,
-  maxMissedFrames: 12,
+  persistenceIouMin: 0.18,
+  maxMissedFrames: 16,
   postCrashHoldSeconds: 10.0,
   postCrashReattachIou: 0.2,
   bboxSmoothingAlpha: 0.55,
@@ -46,9 +46,37 @@ const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
   minAspectRatioCollapse: 1.45,
   minVehicleOverlapIou: 0.15,
   cooldownSeconds: 15.0,
-  targetFps: 8,
+  targetFps: 12,
   cameraLocation: 'CCTV Traffic Node 01',
 };
+
+function seekVideoAndWait(
+  video: HTMLVideoElement,
+  targetTime: number,
+  timeoutMs = 700
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (Math.abs(video.currentTime - targetTime) < 0.002 && video.readyState >= 2) {
+      resolve();
+      return;
+    }
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('seeked', onSeeked);
+      resolve();
+    };
+
+    const onSeeked = () => finish();
+    const timer = window.setTimeout(finish, timeoutMs);
+
+    video.addEventListener('seeked', onSeeked, { once: true });
+    video.currentTime = targetTime;
+  });
+}
 
 function loadStoredIncidents(): IncidentLogEntry[] {
   try {
@@ -145,7 +173,6 @@ export default function App() {
   const lastRealAlertMsRef = useRef<number>(0);
   const inferenceBusyRef = useRef<boolean>(false);
   const pendingAutoPlayRef = useRef<boolean>(false);
-  const lastProcessedVideoTimeRef = useRef<number>(-1);
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>({ state: 'idle' });
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -268,7 +295,6 @@ export default function App() {
       lastLoggedVideoTimeRef.current = -999;
       lastRealAlertMsRef.current = 0;
       pendingAutoPlayRef.current = false;
-      lastProcessedVideoTimeRef.current = -1;
 
       engineRef.current?.resetTracker();
       setIsPlaying(false);
@@ -397,43 +423,54 @@ export default function App() {
     }
 
     let cancelled = false;
-    let rafId = 0;
+    const stepSec = 1 / DEFAULT_DETECTOR_CONFIG.targetFps;
 
-    video.playbackRate = 1.0;
-    video.play().catch(() => {
-      if (!cancelled) {
-        setIsPlaying(false);
-      }
-    });
-
-    const tickRealTime = () => {
-      if (cancelled) return;
-
-      const curTime = video.currentTime;
-      setCurrentTimeSec(curTime);
-
-      if (
-        !inferenceBusyRef.current &&
-        video.readyState >= 2 &&
-        Math.abs(curTime - lastProcessedVideoTimeRef.current) > 0.008
-      ) {
-        lastProcessedVideoTimeRef.current = curTime;
-        void runSingleFrameInference();
-      }
-
-      if (!video.ended) {
-        rafId = window.requestAnimationFrame(tickRealTime);
-      }
-    };
-
-    rafId = window.requestAnimationFrame(tickRealTime);
-
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(rafId);
+    const runPrecisionLoop = async () => {
       if (!video.paused) {
         video.pause();
       }
+
+      if (video.readyState < 2) {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 600);
+          video.addEventListener(
+            'loadeddata',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+
+      while (!cancelled) {
+        if (video.readyState >= 2) {
+          await runSingleFrameInference();
+        }
+        if (cancelled) break;
+
+        const curTime = video.currentTime;
+        setCurrentTimeSec(curTime);
+
+        const dur = Number.isFinite(video.duration) ? video.duration : 0;
+        const nextTime = curTime + stepSec;
+        if (dur > 0 && nextTime >= dur - 0.01) {
+          setIsPlaying(false);
+          break;
+        }
+
+        await seekVideoAndWait(video, nextTime);
+        if (cancelled) break;
+
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      }
+    };
+
+    void runPrecisionLoop();
+
+    return () => {
+      cancelled = true;
     };
   }, [isPlaying, runSingleFrameInference]);
 
@@ -487,20 +524,13 @@ export default function App() {
     setIsPlaying(true);
   };
 
-  const handleSeek = (timeSec: number) => {
+  const handleSeek = async (timeSec: number) => {
     const video = videoRef.current;
     if (!video) return;
-    lastProcessedVideoTimeRef.current = -1;
     engineRef.current?.resetTracker();
-    video.addEventListener(
-      'seeked',
-      () => {
-        void runSingleFrameInference();
-      },
-      { once: true }
-    );
-    video.currentTime = timeSec;
     setCurrentTimeSec(timeSec);
+    await seekVideoAndWait(video, timeSec);
+    await runSingleFrameInference();
   };
 
   const handleClearVideo = () => {
