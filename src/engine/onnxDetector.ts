@@ -235,14 +235,21 @@ interface TrajectoryPoint {
   bh: number;
 }
 
-interface LimbadV8_1Track {
+interface GrayHistoryEntry {
+  t: number;
+  gray: Uint8Array;
+}
+
+interface LimbadV8_2Track {
   id: number;
   bbox: [number, number, number, number];
   clsName: string;
   classId: number;
   conf: number;
+  peakConf: number;
   streak: number;
   missed: number;
+  lastSeenSec: number;
   isConfirmed: boolean;
   statusTag: string;
   crashReason: string;
@@ -250,6 +257,13 @@ interface LimbadV8_1Track {
   netDisp: number;
   trajHistory: TrajectoryPoint[];
   involvedLabels: string[];
+}
+
+interface ConfirmedAccidentZone {
+  trackId: number;
+  bbox: [number, number, number, number];
+  crashReason: string;
+  lastSeenSec: number;
 }
 
 function computeIoU(
@@ -277,6 +291,18 @@ function computeIoUArr(
     { x1: a[0], y1: a[1], x2: a[2], y2: a[3] },
     { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }
   );
+}
+
+function boxCenterDistNorm(
+  a: [number, number, number, number],
+  b: [number, number, number, number],
+  diagLen: number
+): number {
+  const ax = 0.5 * (a[0] + a[2]);
+  const ay = 0.5 * (a[1] + a[3]);
+  const bx = 0.5 * (b[0] + b[2]);
+  const by = 0.5 * (b[1] + b[3]);
+  return Math.hypot(ax - bx, ay - by) / Math.max(1, diagLen);
 }
 
 function smoothBbox(
@@ -417,9 +443,10 @@ export class AccidentDetectorEngine {
   private prepCtx: CanvasRenderingContext2D;
   private inputBuffer: Float32Array;
 
-  private grayHistory: Uint8Array[] = [];
+  private grayHistory: GrayHistoryEntry[] = [];
   private vehicleTracks: TrackedVehicle[] = [];
-  private activeTracks: LimbadV8_1Track[] = [];
+  private activeTracks: LimbadV8_2Track[] = [];
+  private confirmedAccidentZones: ConfirmedAccidentZone[] = [];
   private nextVehicleTrackId = 1;
   private nextTrackId = 1;
   private frameIndex = 0;
@@ -441,12 +468,18 @@ export class AccidentDetectorEngine {
   public resetTracker(): void {
     this.vehicleTracks = [];
     this.activeTracks = [];
+    this.confirmedAccidentZones = [];
     this.grayHistory = [];
     this.nextVehicleTrackId = 1;
     this.nextTrackId = 1;
     this.frameIndex = 0;
     this.rejectedStationaryCandidates = 0;
     this.rejectedTurningOrCruiseCandidates = 0;
+  }
+
+  public clearConfirmedLocks(): void {
+    this.activeTracks = this.activeTracks.filter((t) => !t.isConfirmed);
+    this.confirmedAccidentZones = [];
   }
 
   public isReady(): boolean {
@@ -824,9 +857,12 @@ export class AccidentDetectorEngine {
     }
 
     const blurredGray = gaussianBlur5x5(rawGray, GRAY_W, GRAY_H);
-    const historyMaxLen = Math.max(15, Math.round(config.motionHistorySeconds * config.targetFps));
-    this.grayHistory.push(blurredGray);
-    while (this.grayHistory.length > historyMaxLen) {
+    const timestampSec = video.currentTime;
+    this.grayHistory.push({ t: timestampSec, gray: blurredGray });
+    while (
+      this.grayHistory.length > 2 &&
+      timestampSec - this.grayHistory[0].t > config.motionHistorySeconds
+    ) {
       this.grayHistory.shift();
     }
 
@@ -834,14 +870,13 @@ export class AccidentDetectorEngine {
   }
 
   /**
-   * LIMBAD v8.1 Core-Crop ROI Peak Motion (_compute_roi_peak_motion):
-   * Inspects inner 60% ROI across curr vs t-1 and t-round(fps*0.1) in grayHistory.
+   * LIMBAD v8.2 Core-Crop ROI Peak Motion (_compute_roi_peak_motion):
+   * Inspects inner 60% ROI across curr vs t-1 and closest snapshot >= 0.08s earlier in grayHistory.
    */
   private computeRoiPeakMotion(
     bbox: [number, number, number, number],
     vidW: number,
-    vidH: number,
-    fps: number
+    vidH: number
   ): number {
     if (this.grayHistory.length < 2) {
       return 0;
@@ -868,19 +903,24 @@ export class AccidentDetectorEngine {
       }
     }
 
-    const curr = this.grayHistory[this.grayHistory.length - 1];
-    const step = Math.max(1, Math.round(fps * 0.1));
+    const currEntry = this.grayHistory[this.grayHistory.length - 1];
+    const curr = currEntry.gray;
     const compareIndices = [this.grayHistory.length - 2];
-    const stepIdx = this.grayHistory.length - 1 - step;
-    if (stepIdx >= 0 && stepIdx !== this.grayHistory.length - 2) {
-      compareIndices.push(stepIdx);
+
+    for (let idx = this.grayHistory.length - 2; idx >= 0; idx--) {
+      if (currEntry.t - this.grayHistory[idx].t >= 0.08) {
+        if (idx !== this.grayHistory.length - 2) {
+          compareIndices.push(idx);
+        }
+        break;
+      }
     }
 
     const pixelCount = (ix2 - ix1) * (iy2 - iy1);
     let maxScore = 0;
 
     for (const cmpIdx of compareIndices) {
-      const prev = this.grayHistory[cmpIdx];
+      const prev = this.grayHistory[cmpIdx].gray;
       let sum = 0;
       for (let y = iy1; y < iy2; y++) {
         const rowOff = y * GRAY_W;
@@ -989,7 +1029,7 @@ export class AccidentDetectorEngine {
 
     const minScore = this.hasDirectAccidentClass
       ? config.confTrack
-      : Math.max(0.22, config.confTrack);
+      : Math.max(0.16, config.confTrack);
 
     const channels = dims[1];
     const numAnchors = dims[2];
@@ -1043,24 +1083,23 @@ export class AccidentDetectorEngine {
   }
 
   /**
-   * LIMBAD v8.1 2-Stage Anti-False-Positive Gate (_evaluate_track_physics):
-   * Stage 1: Zero-Jitter Net Displacement + Real Speed + Core ROI Motion (NO visual override).
-   * Stage 2: Crash Kinematics Gate (IMPACT_DECEL | SPINOUT_KINK | FALLEN_COLLAPSE | VEHICLE_COLLISION_IOU).
+   * LIMBAD v8.2 2-Stage + Post-Crash Scene Lock (_evaluate_track_physics):
+   * - Confirmed tracks stay locked regardless of temporary smoke/glare confidence dips.
+   * - Unconfirmed tracks must pass Stage 1 (Anti-Stationary) & Stage 2 (Crash Kinematics).
    */
   private evaluateTrackPhysics(
-    track: LimbadV8_1Track,
-    allTracks: LimbadV8_1Track[],
+    track: LimbadV8_2Track,
+    allTracks: LimbadV8_2Track[],
     diagLen: number,
     roiMotion: number,
     isNight: boolean,
     config: DetectorConfig
   ): { passed: boolean; reason: string } {
-    const reqConf = track.isConfirmed
-      ? config.confTrack
-      : isNight
-        ? config.confTriggerNight
-        : config.confTriggerDay;
+    if (track.isConfirmed) {
+      return { passed: true, reason: track.crashReason || 'CONFIRMED_LOCKED' };
+    }
 
+    const reqConf = isNight ? config.confTriggerNight : config.confTriggerDay;
     if (track.conf < reqConf) {
       return { passed: false, reason: 'LOW_CONF' };
     }
@@ -1105,10 +1144,6 @@ export class AccidentDetectorEngine {
     // --- STAGE 2: CRASH KINEMATICS (Reject Smooth Turns & Normal Cruising) ---
     if (!config.enableCrashKinematicsGate) {
       return { passed: true, reason: 'MOTION_VERIFIED' };
-    }
-
-    if (track.isConfirmed) {
-      return { passed: true, reason: track.crashReason || 'CONFIRMED_LOCKED' };
     }
 
     const segSpeeds: number[] = [];
@@ -1191,7 +1226,7 @@ export class AccidentDetectorEngine {
   }
 
   /**
-   * LIMBAD v8.1 Track Matching + 2-Stage Physics Filtering
+   * LIMBAD v8.2 Track Matching + Post-Crash Hold & Re-Attach
    */
   private evaluateV8_1Tracks(
     detections: RawDetection[],
@@ -1206,7 +1241,6 @@ export class AccidentDetectorEngine {
     accidentTrigger: AccidentTrigger | null;
   } {
     const diagLen = Math.hypot(vidW, vidH);
-    const historyMaxLen = Math.max(15, Math.round(config.motionHistorySeconds * config.targetFps));
 
     const rawDets: Array<{
       xyxy: [number, number, number, number];
@@ -1357,19 +1391,26 @@ export class AccidentDetectorEngine {
       }
     }
 
+    // Prioritize IoU matching for already confirmed accident tracks
     const matchedTrkIndices = new Set<number>();
     const matchedDetIndices = new Set<number>();
-    const pairs: Array<{ iou: number; ti: number; di: number }> = [];
+    const pairs: Array<{ confirmedPriority: number; iou: number; ti: number; di: number }> = [];
 
     for (let ti = 0; ti < this.activeTracks.length; ti++) {
+      const trk = this.activeTracks[ti];
+      const minReqIou = trk.isConfirmed ? 0.1 : config.persistenceIouMin;
       for (let di = 0; di < rawDets.length; di++) {
-        const iou = computeIoUArr(this.activeTracks[ti].bbox, rawDets[di].xyxy);
-        if (iou >= config.persistenceIouMin) {
-          pairs.push({ iou, ti, di });
+        const iou = computeIoUArr(trk.bbox, rawDets[di].xyxy);
+        if (iou >= minReqIou) {
+          pairs.push({ confirmedPriority: trk.isConfirmed ? 1 : 0, iou, ti, di });
         }
       }
     }
-    pairs.sort((a, b) => b.iou - a.iou);
+    pairs.sort((a, b) =>
+      a.confirmedPriority !== b.confirmedPriority
+        ? b.confirmedPriority - a.confirmedPriority
+        : b.iou - a.iou
+    );
 
     const alpha = config.bboxSmoothingAlpha;
     for (const { ti, di } of pairs) {
@@ -1383,24 +1424,42 @@ export class AccidentDetectorEngine {
       trk.clsName = det.clsName;
       trk.classId = det.classId;
       trk.conf = det.conf;
+      trk.peakConf = Math.max(trk.peakConf, det.conf);
       trk.involvedLabels = det.involvedLabels;
       trk.missed = 0;
+      trk.lastSeenSec = timestampSec;
     }
 
+    // New detections: check confirmedAccidentZones for Post-Crash Re-Attach
     for (let di = 0; di < rawDets.length; di++) {
       if (!matchedDetIndices.has(di)) {
         const det = rawDets[di];
+        let reattachedZone: ConfirmedAccidentZone | null = null;
+
+        for (const zone of this.confirmedAccidentZones) {
+          if (timestampSec - zone.lastSeenSec <= config.postCrashHoldSeconds) {
+            const iouZ = computeIoUArr(zone.bbox, det.xyxy);
+            const distZ = boxCenterDistNorm(zone.bbox, det.xyxy, diagLen);
+            if (iouZ >= config.postCrashReattachIou || distZ <= 0.12) {
+              reattachedZone = zone;
+              break;
+            }
+          }
+        }
+
         this.activeTracks.push({
-          id: this.nextTrackId++,
+          id: reattachedZone ? reattachedZone.trackId : this.nextTrackId++,
           bbox: [...det.xyxy],
           clsName: det.clsName,
           classId: det.classId,
           conf: det.conf,
-          streak: 0,
+          peakConf: det.conf,
+          streak: reattachedZone ? config.consecutiveFramesRequired : 0,
           missed: 0,
-          isConfirmed: false,
-          statusTag: 'WARMUP_TRACK',
-          crashReason: '',
+          lastSeenSec: timestampSec,
+          isConfirmed: Boolean(reattachedZone),
+          statusTag: reattachedZone ? reattachedZone.crashReason : 'WARMUP_TRACK',
+          crashReason: reattachedZone ? reattachedZone.crashReason : '',
           peakSpeed: 0,
           netDisp: 0,
           trajHistory: [],
@@ -1409,12 +1468,16 @@ export class AccidentDetectorEngine {
       }
     }
 
-    const survivingTracks: LimbadV8_1Track[] = [];
+    const survivingTracks: LimbadV8_2Track[] = [];
     for (let ti = 0; ti < this.activeTracks.length; ti++) {
       const trk = this.activeTracks[ti];
       if (!matchedTrkIndices.has(ti)) {
         trk.missed += 1;
-        if (trk.missed > config.maxMissedFrames) {
+        if (trk.isConfirmed) {
+          if (timestampSec - trk.lastSeenSec > config.postCrashHoldSeconds) {
+            continue;
+          }
+        } else if (trk.missed > config.maxMissedFrames) {
           continue;
         }
       }
@@ -1426,11 +1489,14 @@ export class AccidentDetectorEngine {
       const bh = Math.max(1, y2 - y1);
 
       trk.trajHistory.push({ t: timestampSec, cx, cy, bw, bh });
-      while (trk.trajHistory.length > historyMaxLen) {
+      while (
+        trk.trajHistory.length > 3 &&
+        timestampSec - trk.trajHistory[0].t > config.motionHistorySeconds
+      ) {
         trk.trajHistory.shift();
       }
 
-      const roiMotion = this.computeRoiPeakMotion(trk.bbox, vidW, vidH, config.targetFps);
+      const roiMotion = this.computeRoiPeakMotion(trk.bbox, vidW, vidH);
       const { passed, reason } = this.evaluateTrackPhysics(
         trk,
         this.activeTracks,
@@ -1446,9 +1512,24 @@ export class AccidentDetectorEngine {
         if (trk.streak >= config.consecutiveFramesRequired) {
           trk.isConfirmed = true;
           trk.crashReason = reason;
+
+          const existingZone = this.confirmedAccidentZones.find((z) => z.trackId === trk.id);
+          if (existingZone) {
+            existingZone.bbox = [...trk.bbox];
+            existingZone.lastSeenSec = timestampSec;
+          } else {
+            this.confirmedAccidentZones.push({
+              trackId: trk.id,
+              bbox: [...trk.bbox],
+              crashReason: reason,
+              lastSeenSec: timestampSec,
+            });
+          }
         }
       } else {
-        trk.streak = Math.max(0, trk.streak - 1);
+        if (!trk.isConfirmed) {
+          trk.streak = Math.max(0, trk.streak - 1);
+        }
         if (reason === 'REJECTED_STATIONARY') {
           this.rejectedStationaryCandidates += 1;
         } else if (reason === 'REJECTED_SMOOTH_TURN_OR_CRUISE') {
@@ -1470,7 +1551,9 @@ export class AccidentDetectorEngine {
       };
     }
 
-    const bestTrk = confirmedNow.reduce((best, cur) => (cur.conf > best.conf ? cur : best));
+    const bestTrk = confirmedNow.reduce((best, cur) =>
+      cur.peakConf > best.peakConf ? cur : best
+    );
 
     const confirmedBoxes: BoundingBox[] = confirmedNow.map((trk) => ({
       id: `acc-${trk.id}`,
@@ -1479,7 +1562,7 @@ export class AccidentDetectorEngine {
       y1: trk.bbox[1],
       x2: trk.bbox[2],
       y2: trk.bbox[3],
-      confidence: trk.conf,
+      confidence: trk.missed === 0 ? trk.conf : trk.peakConf,
       classId: trk.classId,
       label: trk.clsName,
       isAccidentInvolved: true,
@@ -1488,8 +1571,10 @@ export class AccidentDetectorEngine {
 
     const trigger: AccidentTrigger = {
       className: bestTrk.clsName,
-      confidence: bestTrk.conf,
-      reason: bestTrk.crashReason || `Accident (${bestTrk.clsName}) ${(bestTrk.conf * 100).toFixed(1)}%`,
+      confidence: bestTrk.peakConf,
+      reason:
+        bestTrk.crashReason ||
+        `Accident (${bestTrk.clsName}) ${(bestTrk.peakConf * 100).toFixed(1)}%`,
       bboxXyxy: bestTrk.bbox,
       collisionBox: {
         x1: bestTrk.bbox[0],
@@ -1515,11 +1600,14 @@ export function drawDetectionsOnCanvas(
   confirmedBoxes: BoundingBox[],
   status: DetectionStatusLevel,
   cameraLocation = 'CCTV Traffic Node 01',
-  frameIndex = 0
+  frameIndex = 0,
+  clearBackground = true
 ): void {
-  ctx.clearRect(0, 0, width, height);
+  if (clearBackground) {
+    ctx.clearRect(0, 0, width, height);
+  }
 
-  const isAccident = status === 'Accident' && confirmedBoxes.length > 0;
+  const isAccident = status === 'Accident';
   const bannerHeight = Math.max(30, Math.round(height * 0.065));
   const bannerColor = isAccident ? 'rgba(220, 38, 38, 0.92)' : 'rgba(22, 163, 74, 0.85)';
   const statusText = isAccident ? 'STATUS: ACCIDENT' : 'STATUS: NORMAL';
@@ -1542,7 +1630,7 @@ export function drawDetectionsOnCanvas(
   }
   ctx.restore();
 
-  if (!isAccident) return;
+  if (!isAccident || confirmedBoxes.length === 0) return;
 
   for (const box of confirmedBoxes) {
     const bw = box.x2 - box.x1;

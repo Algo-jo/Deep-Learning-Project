@@ -51,6 +51,7 @@ export interface IncidentLogEntry {
   bboxXyxy: [number, number, number, number];
   location: string;
   confidence: number;
+  snapshotDataUrl?: string;
 }
 
 export interface DetectorConfig {
@@ -65,6 +66,8 @@ export interface DetectorConfig {
   consecutiveFramesRequired: number;
   persistenceIouMin: number;
   maxMissedFrames: number;
+  postCrashHoldSeconds: number;
+  postCrashReattachIou: number;
   bboxSmoothingAlpha: number;
   enableMotionGate: boolean;
   motionHistorySeconds: number;

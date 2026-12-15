@@ -9,6 +9,7 @@ import {
 } from './engine/onnxDetector';
 import type {
   AccidentTrigger,
+  BoundingBox,
   DetectorConfig,
   FrameInferenceResult,
   IncidentLogEntry,
@@ -18,19 +19,21 @@ import { playEmergencyAlertTone } from './utils/alerting';
 
 const INCIDENTS_STORAGE_KEY = 'roadwatch_incident_logs_v2';
 
-// Aligned with Traffic_Accident_Video_Analytics_Dynamic_v8.1 (Anti-Stationary & Crash Kinematics)
+// Aligned with Traffic_Accident_Video_Analytics_Dynamic_v8.2 (Post-Crash Hold & Re-Attach)
 const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
   enableNightClahe: true,
-  nightLumaThreshold: 88.0,
+  nightLumaThreshold: 95.0,
   claheClipLimit: 2.6,
   claheGridSize: [8, 8],
   confTriggerDay: 0.46,
-  confTriggerNight: 0.32,
-  confTrack: 0.22,
+  confTriggerNight: 0.3,
+  confTrack: 0.16,
   iouThreshold: 0.45,
-  consecutiveFramesRequired: 4,
-  persistenceIouMin: 0.22,
-  maxMissedFrames: 10,
+  consecutiveFramesRequired: 3,
+  persistenceIouMin: 0.2,
+  maxMissedFrames: 12,
+  postCrashHoldSeconds: 10.0,
+  postCrashReattachIou: 0.2,
   bboxSmoothingAlpha: 0.55,
   enableMotionGate: true,
   motionHistorySeconds: 2.5,
@@ -62,7 +65,61 @@ function saveStoredIncidents(items: IncidentLogEntry[]): void {
   try {
     localStorage.setItem(INCIDENTS_STORAGE_KEY, JSON.stringify(items));
   } catch {
-    // Ignore storage quota failure
+    // Fallback if snapshots exceed localStorage quota: keep latest 10 snapshots and strip older ones
+    try {
+      const trimmed = items.map((item, idx) =>
+        idx < 10 ? item : { ...item, snapshotDataUrl: undefined }
+      );
+      localStorage.setItem(INCIDENTS_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Ignore storage quota failure
+    }
+  }
+}
+
+function captureIncidentSnapshot(
+  video: HTMLVideoElement,
+  confirmedBoxes: BoundingBox[],
+  cameraLocation: string,
+  frameIndex: number
+): string | undefined {
+  try {
+    const srcW = video.videoWidth || 640;
+    const srcH = video.videoHeight || 360;
+    const scale = Math.min(1, 960 / Math.max(1, srcW));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    const snapCanvas = document.createElement('canvas');
+    snapCanvas.width = dstW;
+    snapCanvas.height = dstH;
+    const ctx = snapCanvas.getContext('2d');
+    if (!ctx) return undefined;
+
+    ctx.drawImage(video, 0, 0, dstW, dstH);
+
+    const scaledBoxes: BoundingBox[] = confirmedBoxes.map((b) => ({
+      ...b,
+      x1: b.x1 * scale,
+      y1: b.y1 * scale,
+      x2: b.x2 * scale,
+      y2: b.y2 * scale,
+    }));
+
+    drawDetectionsOnCanvas(
+      ctx,
+      dstW,
+      dstH,
+      scaledBoxes,
+      'Accident',
+      cameraLocation,
+      frameIndex,
+      false
+    );
+
+    return snapCanvas.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return undefined;
   }
 }
 
@@ -72,28 +129,6 @@ function generateIncidentId(now: Date): string {
   const timePart = `${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
   const hexPart = Math.random().toString(16).slice(2, 6).toUpperCase().padEnd(4, '0');
   return `INC-${datePart}-${timePart}-${hexPart}`;
-}
-
-function seekVideoAndWait(video: HTMLVideoElement, targetTime: number): Promise<void> {
-  return new Promise((resolve) => {
-    if (Math.abs(video.currentTime - targetTime) < 0.005) {
-      resolve();
-      return;
-    }
-
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      video.removeEventListener('seeked', done);
-      window.clearTimeout(timerId);
-      resolve();
-    };
-
-    const timerId = window.setTimeout(done, 1200);
-    video.addEventListener('seeked', done, { once: true });
-    video.currentTime = targetTime;
-  });
 }
 
 export default function App() {
@@ -110,6 +145,7 @@ export default function App() {
   const lastRealAlertMsRef = useRef<number>(0);
   const inferenceBusyRef = useRef<boolean>(false);
   const pendingAutoPlayRef = useRef<boolean>(false);
+  const lastProcessedVideoTimeRef = useRef<number>(-1);
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>({ state: 'idle' });
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -130,6 +166,11 @@ export default function App() {
 
   const modelStatusRef = useRef(modelStatus);
   modelStatusRef.current = modelStatus;
+
+  const activeAlertRef = useRef<AccidentTrigger | null>(activeAlert);
+  activeAlertRef.current = activeAlert;
+
+  const lastFrameIndexRef = useRef<number>(0);
 
   useEffect(() => {
     saveStoredIncidents(incidents);
@@ -163,7 +204,11 @@ export default function App() {
   }, [videoUrl]);
 
   const recordAccidentIncident = useCallback(
-    (frameResult: FrameInferenceResult, trigger: AccidentTrigger) => {
+    (
+      frameResult: FrameInferenceResult,
+      trigger: AccidentTrigger,
+      snapshotDataUrl?: string
+    ) => {
       const cfg = DEFAULT_DETECTOR_CONFIG;
       const nowMs = Date.now();
       const cooldownSec = cfg.cooldownSeconds;
@@ -201,8 +246,10 @@ export default function App() {
         bboxXyxy: trigger.bboxXyxy,
         location: cfg.cameraLocation,
         confidence: trigger.confidence,
+        snapshotDataUrl,
       };
 
+      activeAlertRef.current = trigger;
       setActiveAlert(trigger);
       setIncidents((prev) => [newEntry, ...prev]);
       playEmergencyAlertTone();
@@ -221,6 +268,7 @@ export default function App() {
       lastLoggedVideoTimeRef.current = -999;
       lastRealAlertMsRef.current = 0;
       pendingAutoPlayRef.current = false;
+      lastProcessedVideoTimeRef.current = -1;
 
       engineRef.current?.resetTracker();
       setIsPlaying(false);
@@ -296,6 +344,22 @@ export default function App() {
       }
 
       const result = await engine.runAccidentDetectorFrame(video, DEFAULT_DETECTOR_CONFIG);
+      lastFrameIndexRef.current = result.frameIndex;
+
+      if (result.accidentDetected && result.accidentTrigger) {
+        const snapshotDataUrl = captureIncidentSnapshot(
+          video,
+          result.confirmedBoxes,
+          DEFAULT_DETECTOR_CONFIG.cameraLocation,
+          result.frameIndex
+        );
+        recordAccidentIncident(result, result.accidentTrigger, snapshotDataUrl);
+      }
+
+      // Keep STATUS: ACCIDENT red latched while Emergency Alert is visible; return to green only when dismissed via (X)
+      const isAlertLatched = activeAlertRef.current !== null;
+      const effectiveStatus = isAlertLatched ? 'Accident' : 'Normal';
+      const boxesToRender = isAlertLatched ? result.confirmedBoxes : [];
 
       const ctx = canvas.getContext('2d');
       if (ctx) {
@@ -303,15 +367,11 @@ export default function App() {
           ctx,
           canvas.width,
           canvas.height,
-          result.confirmedBoxes,
-          result.status,
+          boxesToRender,
+          effectiveStatus,
           DEFAULT_DETECTOR_CONFIG.cameraLocation,
           result.frameIndex
         );
-      }
-
-      if (result.accidentDetected && result.accidentTrigger) {
-        recordAccidentIncident(result, result.accidentTrigger);
       }
 
       return result;
@@ -323,45 +383,57 @@ export default function App() {
   }, [recordAccidentIncident]);
 
   useEffect(() => {
-    if (!isPlaying) return;
-
     const video = videoRef.current;
+    if (!isPlaying) {
+      if (video && !video.paused) {
+        video.pause();
+      }
+      return;
+    }
+
     if (!video) {
       setIsPlaying(false);
       return;
     }
 
     let cancelled = false;
+    let rafId = 0;
 
-    const runPrecisionLoop = async () => {
-      video.pause();
-      while (!cancelled) {
-        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-        const stepSec = 1 / Math.max(4, DEFAULT_DETECTOR_CONFIG.targetFps);
+    video.playbackRate = 1.0;
+    video.play().catch(() => {
+      if (!cancelled) {
+        setIsPlaying(false);
+      }
+    });
 
-        setCurrentTimeSec(video.currentTime);
-        await runSingleFrameInference();
+    const tickRealTime = () => {
+      if (cancelled) return;
 
-        if (cancelled) break;
+      const curTime = video.currentTime;
+      setCurrentTimeSec(curTime);
 
-        if (dur > 0 && video.currentTime >= dur - 0.03) {
-          setIsPlaying(false);
-          break;
-        }
+      if (
+        !inferenceBusyRef.current &&
+        video.readyState >= 2 &&
+        Math.abs(curTime - lastProcessedVideoTimeRef.current) > 0.008
+      ) {
+        lastProcessedVideoTimeRef.current = curTime;
+        void runSingleFrameInference();
+      }
 
-        const nextTime =
-          dur > 0 ? Math.min(dur, video.currentTime + stepSec) : video.currentTime + stepSec;
-        await seekVideoAndWait(video, nextTime);
-
-        if (cancelled) break;
-        await new Promise((r) => window.setTimeout(r, 0));
+      if (!video.ended) {
+        rafId = window.requestAnimationFrame(tickRealTime);
       }
     };
 
-    runPrecisionLoop();
+    rafId = window.requestAnimationFrame(tickRealTime);
 
     return () => {
       cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (!video.paused) {
+        video.pause();
+      }
     };
   }, [isPlaying, runSingleFrameInference]);
 
@@ -381,7 +453,7 @@ export default function App() {
           canvas.width,
           canvas.height,
           [],
-          'Normal',
+          activeAlertRef.current ? 'Accident' : 'Normal',
           DEFAULT_DETECTOR_CONFIG.cameraLocation,
           0
         );
@@ -418,12 +490,17 @@ export default function App() {
   const handleSeek = (timeSec: number) => {
     const video = videoRef.current;
     if (!video) return;
+    lastProcessedVideoTimeRef.current = -1;
+    engineRef.current?.resetTracker();
+    video.addEventListener(
+      'seeked',
+      () => {
+        void runSingleFrameInference();
+      },
+      { once: true }
+    );
     video.currentTime = timeSec;
     setCurrentTimeSec(timeSec);
-    engineRef.current?.resetTracker();
-    window.setTimeout(() => {
-      runSingleFrameInference();
-    }, 60);
   };
 
   const handleClearVideo = () => {
@@ -436,11 +513,33 @@ export default function App() {
     setVideoUrl(null);
     setVideoName('');
     setIsPlaying(false);
+    activeAlertRef.current = null;
     setActiveAlert(null);
     setCurrentTimeSec(0);
     setDurationSec(0);
     pendingAutoPlayRef.current = false;
     sourceFileRef.current = null;
+  };
+
+  const handleDismissAlert = () => {
+    activeAlertRef.current = null;
+    setActiveAlert(null);
+    engineRef.current?.clearConfirmedLocks();
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        drawDetectionsOnCanvas(
+          ctx,
+          canvas.width,
+          canvas.height,
+          [],
+          'Normal',
+          DEFAULT_DETECTOR_CONFIG.cameraLocation,
+          lastFrameIndexRef.current
+        );
+      }
+    }
   };
 
   const openLogsPage = () => {
@@ -460,13 +559,13 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0B0F17] text-slate-100">
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0B0F17]/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-3.5 pr-12 sm:pr-14">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-6 py-3.5 pr-12 sm:pr-14">
           <button
             type="button"
             onClick={openDetectorPage}
-            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-left text-sm sm:text-base font-bold tracking-tight text-white hover:text-red-400 transition-colors cursor-pointer"
           >
-            RoadWatch
+            S.T.R.I.D.E: Smart Traffic Response &amp; Incident Detection Engine
           </button>
 
           <div className="flex items-center shrink-0">
@@ -519,7 +618,7 @@ export default function App() {
             activeAlert={activeAlert}
             onTogglePlay={handleTogglePlay}
             onSeek={handleSeek}
-            onDismissAlert={() => setActiveAlert(null)}
+            onDismissAlert={handleDismissAlert}
             onVideoMetadataLoaded={handleVideoMetadataLoaded}
             onVideoError={handleVideoError}
             onVideoEnded={() => setIsPlaying(false)}
@@ -529,7 +628,6 @@ export default function App() {
         {activePage === 'logs' && (
           <IncidentLogsPage
             incidents={incidents}
-            onBackToDetector={openDetectorPage}
             onDeleteIncident={(id) =>
               setIncidents((prev) => prev.filter((item) => item.id !== id))
             }
@@ -538,6 +636,7 @@ export default function App() {
             }
             onClearAll={() => {
               setIncidents([]);
+              activeAlertRef.current = null;
               setActiveAlert(null);
             }}
           />
