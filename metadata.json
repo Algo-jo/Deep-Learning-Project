@@ -1,0 +1,6 @@
+{
+  "name": "RoadWatch — Traffic Accident Detection & Incident Logger",
+  "description": "Deep learning traffic accident detection console powered by browser ONNX inference, real-time bounding boxes, emergency alerts, and automatic incident logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

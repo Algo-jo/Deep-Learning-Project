@@ -1,0 +1,84 @@
+export interface BoundingBox {
+  id: string;
+  trackId: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  confidence: number;
+  classId: number;
+  label: string;
+  isAccidentInvolved: boolean;
+  isDirectAccidentClass: boolean;
+}
+
+export type DetectionStatusLevel = 'Normal' | 'Accident';
+
+export interface AccidentTrigger {
+  className: string;
+  confidence: number;
+  reason: string;
+  bboxXyxy: [number, number, number, number];
+  collisionBox: { x1: number; y1: number; x2: number; y2: number };
+  involvedLabels: string[];
+}
+
+export interface FrameInferenceResult {
+  frameIndex: number;
+  confirmedBoxes: BoundingBox[];
+  status: DetectionStatusLevel;
+  accidentDetected: boolean;
+  accidentTrigger: AccidentTrigger | null;
+  highestRawConfidence: number;
+  peakMotionScore: number;
+  rejectedStaticCandidates: number;
+  inferenceMs: number;
+  timestampSec: number;
+}
+
+export interface IncidentLogEntry {
+  id: string;
+  incidentId: string;
+  videoName: string;
+  frameIndex: number;
+  videoTimestampSec: number;
+  videoTimestampFormatted: string;
+  detectedAtIso: string;
+  detectedAtFormatted: string;
+  className: string;
+  bboxXyxy: [number, number, number, number];
+  location: string;
+  confidence: number;
+}
+
+export interface DetectorConfig {
+  confTrigger: number;
+  confTrack: number;
+  iouThreshold: number;
+  persistenceIoUMin: number;
+  consecutiveFramesRequired: number;
+  maxMissedFrames: number;
+  bboxSmoothingAlpha: number;
+  enableMotionGate: boolean;
+  motionHistorySeconds: number;
+  minImpactMotionScore: number;
+  maxStaticTrackSeconds: number;
+  highConfStaticBypass: number;
+  cooldownSeconds: number;
+  targetFps: number;
+  cameraLocation: string;
+}
+
+export type ModelStatus =
+  | { state: 'idle' }
+  | { state: 'loading'; progressText: string; percent: number }
+  | {
+      state: 'ready';
+      modelName: string;
+      inputShape: string;
+      outputShape: string;
+      executionProvider: 'webgpu' | 'wasm';
+      classesCount: number;
+      hasDirectAccidentClass: boolean;
+    }
+  | { state: 'error'; message: string };
