@@ -18,23 +18,33 @@ import { playEmergencyAlertTone } from './utils/alerting';
 
 const INCIDENTS_STORAGE_KEY = 'roadwatch_incident_logs_v2';
 
-// Aligned with Traffic_Accident_Video_Analytics_Dynamic_v7_ONNX.ipynb
+// Aligned with Traffic_Accident_Video_Analytics_Dynamic_v8.1 (Anti-Stationary & Crash Kinematics)
 const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
-  confTrigger: 0.28,
-  confTrack: 0.2,
+  enableNightClahe: true,
+  nightLumaThreshold: 88.0,
+  claheClipLimit: 2.6,
+  claheGridSize: [8, 8],
+  confTriggerDay: 0.46,
+  confTriggerNight: 0.32,
+  confTrack: 0.22,
   iouThreshold: 0.45,
-  persistenceIoUMin: 0.12,
-  consecutiveFramesRequired: 2,
+  consecutiveFramesRequired: 4,
+  persistenceIouMin: 0.22,
   maxMissedFrames: 10,
-  bboxSmoothingAlpha: 0.65,
+  bboxSmoothingAlpha: 0.55,
   enableMotionGate: true,
   motionHistorySeconds: 2.5,
-  minImpactMotionScore: 2.5,
-  maxStaticTrackSeconds: 8.0,
-  highConfStaticBypass: 0.7,
-  cooldownSeconds: 10,
+  minNetDisplacementDiag: 0.045,
+  minPreImpactSpeedDiag: 0.065,
+  minRoiPixelMotion: 3.2,
+  enableCrashKinematicsGate: true,
+  minImpactSpeedDropRatio: 0.52,
+  minSpinoutAngleDeg: 55.0,
+  minAspectRatioCollapse: 1.45,
+  minVehicleOverlapIou: 0.15,
+  cooldownSeconds: 15.0,
   targetFps: 8,
-  cameraLocation: 'CCTV-01 - Jl. Sudirman KM 4.2',
+  cameraLocation: 'CCTV Traffic Node 01',
 };
 
 function loadStoredIncidents(): IncidentLogEntry[] {
@@ -99,6 +109,7 @@ export default function App() {
   const lastLoggedVideoTimeRef = useRef<number>(-999);
   const lastRealAlertMsRef = useRef<number>(0);
   const inferenceBusyRef = useRef<boolean>(false);
+  const pendingAutoPlayRef = useRef<boolean>(false);
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>({ state: 'idle' });
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -135,6 +146,13 @@ export default function App() {
   useEffect(() => {
     loadDefaultOnnxModel();
   }, [loadDefaultOnnxModel]);
+
+  useEffect(() => {
+    if (modelStatus.state === 'ready' && pendingAutoPlayRef.current && videoRef.current) {
+      pendingAutoPlayRef.current = false;
+      setIsPlaying(true);
+    }
+  }, [modelStatus.state]);
 
   useEffect(() => {
     return () => {
@@ -202,6 +220,7 @@ export default function App() {
       transcodeAttemptedRef.current = false;
       lastLoggedVideoTimeRef.current = -999;
       lastRealAlertMsRef.current = 0;
+      pendingAutoPlayRef.current = false;
 
       engineRef.current?.resetTracker();
       setIsPlaying(false);
@@ -370,7 +389,10 @@ export default function App() {
     }
 
     if (modelStatusRef.current.state === 'ready') {
+      pendingAutoPlayRef.current = false;
       setIsPlaying(true);
+    } else {
+      pendingAutoPlayRef.current = true;
     }
   };
 
@@ -417,6 +439,7 @@ export default function App() {
     setActiveAlert(null);
     setCurrentTimeSec(0);
     setDurationSec(0);
+    pendingAutoPlayRef.current = false;
     sourceFileRef.current = null;
   };
 

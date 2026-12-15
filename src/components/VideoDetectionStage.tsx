@@ -132,43 +132,29 @@ export function VideoDetectionStage({
         className="hidden"
       />
 
-      {/* Transient loading or error fallback if ONNX model is not ready */}
-      {(modelStatus.state === 'loading' || modelStatus.state === 'error') && (
+      {/* Transient error fallback only if ONNX model fails to import */}
+      {modelStatus.state === 'error' && (
         <div className="mx-auto max-w-3xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#111827] px-4 py-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            {modelStatus.state === 'loading' && (
-              <>
-                <div className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-600 border-t-sky-400 shrink-0" />
-                <span className="font-medium text-slate-200">{modelStatus.progressText}</span>
-                <span className="font-mono tabular-nums text-slate-400">({modelStatus.percent}%)</span>
-              </>
-            )}
-
-            {modelStatus.state === 'error' && (
-              <>
-                <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
-                <span className="font-medium text-red-300">{modelStatus.message}</span>
-                <button
-                  type="button"
-                  onClick={onRetryModelLoad}
-                  className="underline text-slate-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Retry
-                </button>
-              </>
-            )}
-          </div>
-
-          {modelStatus.state === 'error' && (
+            <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
+            <span className="font-medium text-red-300">{modelStatus.message}</span>
             <button
               type="button"
-              onClick={() => onnxInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={onRetryModelLoad}
+              className="underline text-slate-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <FileUp className="h-3.5 w-3.5 text-sky-400" />
-              Upload Local .onnx Model
+              Retry
             </button>
-          )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onnxInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileUp className="h-3.5 w-3.5 text-sky-400" />
+            Upload Local .onnx Model
+          </button>
         </div>
       )}
 

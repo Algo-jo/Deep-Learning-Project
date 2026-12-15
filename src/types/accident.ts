@@ -30,8 +30,10 @@ export interface FrameInferenceResult {
   accidentDetected: boolean;
   accidentTrigger: AccidentTrigger | null;
   highestRawConfidence: number;
-  peakMotionScore: number;
-  rejectedStaticCandidates: number;
+  isNight: boolean;
+  meanLuma: number;
+  rejectedStationaryCandidates: number;
+  rejectedTurningOrCruiseCandidates: number;
   inferenceMs: number;
   timestampSec: number;
 }
@@ -52,18 +54,28 @@ export interface IncidentLogEntry {
 }
 
 export interface DetectorConfig {
-  confTrigger: number;
+  enableNightClahe: boolean;
+  nightLumaThreshold: number;
+  claheClipLimit: number;
+  claheGridSize: [number, number];
+  confTriggerDay: number;
+  confTriggerNight: number;
   confTrack: number;
   iouThreshold: number;
-  persistenceIoUMin: number;
   consecutiveFramesRequired: number;
+  persistenceIouMin: number;
   maxMissedFrames: number;
   bboxSmoothingAlpha: number;
   enableMotionGate: boolean;
   motionHistorySeconds: number;
-  minImpactMotionScore: number;
-  maxStaticTrackSeconds: number;
-  highConfStaticBypass: number;
+  minNetDisplacementDiag: number;
+  minPreImpactSpeedDiag: number;
+  minRoiPixelMotion: number;
+  enableCrashKinematicsGate: boolean;
+  minImpactSpeedDropRatio: number;
+  minSpinoutAngleDeg: number;
+  minAspectRatioCollapse: number;
+  minVehicleOverlapIou: number;
   cooldownSeconds: number;
   targetFps: number;
   cameraLocation: string;

@@ -38,6 +38,46 @@ app.get('/ort/:filename', (req, res) => {
   fs.createReadStream(target).pipe(res);
 });
 
+const HF_ONNX_MODEL_URL =
+  'https://huggingface.co/spaces/algojo7/deep-learning-model/resolve/main/best_fixed.onnx';
+
+// Relay endpoint to import best_fixed.onnx directly from Hugging Face when browser CORS blocks redirects
+app.get('/api/model/huggingface', async (_req, res) => {
+  try {
+    const hfResponse = await fetch(HF_ONNX_MODEL_URL, { redirect: 'follow' });
+    if (!hfResponse.ok || !hfResponse.body) {
+      res.status(hfResponse.status || 502).json({
+        error: `Failed to fetch Hugging Face model (HTTP ${hfResponse.status})`,
+      });
+      return;
+    }
+
+    const contentLength = hfResponse.headers.get('content-length');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (contentLength) {
+      res.setHeader('Content-Length', contentLength);
+    }
+
+    const reader = hfResponse.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        res.write(Buffer.from(value));
+      }
+    }
+    res.end();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Hugging Face fetch failed';
+    if (!res.headersSent) {
+      res.status(502).json({ error: `Hugging Face import error: ${message}` });
+    } else {
+      res.end();
+    }
+  }
+});
+
 // Fallback endpoint to transcode AVI or unsupported browser video codecs to MP4 (H.264) via ffmpeg
 app.post('/api/transcode', express.raw({ type: '*/*', limit: '250mb' }), async (req, res) => {
   const rawBody = req.body as Buffer;

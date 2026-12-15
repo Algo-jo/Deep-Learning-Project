@@ -10,10 +10,11 @@ import type {
 
 export const DEFAULT_ONNX_MODEL_URL =
   'https://huggingface.co/spaces/algojo7/deep-learning-model/resolve/main/best_fixed.onnx';
+export const HF_PROXY_MODEL_URL = '/api/model/huggingface';
 
 const CACHE_NAME = 'roadwatch-onnx-models-v1';
-const MOTION_W = 160;
-const MOTION_H = 90;
+const GRAY_W = 320;
+const GRAY_H = 180;
 
 const COCO_CLASSES: Record<number, string> = {
   0: 'person',
@@ -53,6 +54,19 @@ const POSITIVE_TOKENS = [
   'sedang',
   'berat',
 ];
+
+const SRGB_TO_LIN_LUT = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const c = i / 255;
+  SRGB_TO_LIN_LUT[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+const Y_TO_LAB_L_LUT = new Uint8Array(4096);
+for (let i = 0; i < 4096; i++) {
+  const y = i / 4095;
+  const lStar = y > 0.008856 ? 116 * Math.cbrt(y) - 16 : 903.3 * y;
+  Y_TO_LAB_L_LUT[i] = Math.max(0, Math.min(255, Math.round(lStar * 2.55)));
+}
 
 function isPositiveAccidentClass(name: string): boolean {
   const lower = name.toLowerCase();
@@ -120,6 +134,72 @@ function extractOnnxMetadata(buffer: ArrayBuffer): {
   return { names, inputSize };
 }
 
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = (p / 100) * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  const frac = rank - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+function median(values: number[]): number {
+  return percentile(values, 50);
+}
+
+function mean(values: number[]): number {
+  if (values.length === 0) return 0;
+  let s = 0;
+  for (const v of values) s += v;
+  return s / values.length;
+}
+
+/**
+ * Separable 5x5 Gaussian blur [1, 4, 6, 4, 1] / 16 to suppress sensor/compression flicker before ROI motion checks.
+ */
+function gaussianBlur5x5(src: Uint8Array, w: number, h: number): Uint8Array {
+  const temp = new Float32Array(w * h);
+  const dst = new Uint8Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const xm2 = x >= 2 ? x - 2 : 0;
+      const xm1 = x >= 1 ? x - 1 : 0;
+      const xp1 = x + 1 < w ? x + 1 : w - 1;
+      const xp2 = x + 2 < w ? x + 2 : w - 1;
+      temp[row + x] =
+        (src[row + xm2] +
+          4 * src[row + xm1] +
+          6 * src[row + x] +
+          4 * src[row + xp1] +
+          src[row + xp2]) *
+        0.0625;
+    }
+  }
+
+  for (let y = 0; y < h; y++) {
+    const ym2 = (y >= 2 ? y - 2 : 0) * w;
+    const ym1 = (y >= 1 ? y - 1 : 0) * w;
+    const y0 = y * w;
+    const yp1 = (y + 1 < h ? y + 1 : h - 1) * w;
+    const yp2 = (y + 2 < h ? y + 2 : h - 1) * w;
+    for (let x = 0; x < w; x++) {
+      const v =
+        (temp[ym2 + x] +
+          4 * temp[ym1 + x] +
+          6 * temp[y0 + x] +
+          4 * temp[yp1 + x] +
+          temp[yp2 + x]) *
+        0.0625;
+      dst[y0 + x] = Math.max(0, Math.min(255, Math.round(v)));
+    }
+  }
+
+  return dst;
+}
+
 interface RawDetection {
   x1: number;
   y1: number;
@@ -147,18 +227,28 @@ interface TrackedVehicle {
   confidence: number;
 }
 
-interface AccidentTrack {
-  trackId: number;
-  bboxXyxy: [number, number, number, number];
-  className: string;
-  confidence: number;
+interface TrajectoryPoint {
+  t: number;
+  cx: number;
+  cy: number;
+  bw: number;
+  bh: number;
+}
+
+interface LimbadV8_1Track {
+  id: number;
+  bbox: [number, number, number, number];
+  clsName: string;
   classId: number;
-  hits: number;
-  missedFrames: number;
-  staticFrames: number;
-  motionValidated: boolean;
-  confirmed: boolean;
-  reason: string;
+  conf: number;
+  streak: number;
+  missed: number;
+  isConfirmed: boolean;
+  statusTag: string;
+  crashReason: string;
+  peakSpeed: number;
+  netDisp: number;
+  trajHistory: TrajectoryPoint[];
   involvedLabels: string[];
 }
 
@@ -174,8 +264,8 @@ function computeIoU(
   const ih = Math.max(0, iy2 - iy1);
   const inter = iw * ih;
   if (inter <= 0) return 0;
-  const areaA = Math.max(1, (a.x2 - a.x1) * (a.y2 - a.y1));
-  const areaB = Math.max(1, (b.x2 - b.x1) * (b.y2 - b.y1));
+  const areaA = Math.max(1e-6, (a.x2 - a.x1) * (a.y2 - a.y1));
+  const areaB = Math.max(1e-6, (b.x2 - b.x1) * (b.y2 - b.y1));
   return inter / (areaA + areaB - inter);
 }
 
@@ -221,6 +311,98 @@ function nonMaxSuppression(detections: RawDetection[], iouThreshold = 0.45): Raw
   return kept;
 }
 
+/**
+ * OpenCV-equivalent 8x8 tile CLAHE on CIE L* channel (0..255).
+ */
+function applyTileClahe(
+  lPlane: Uint8Array,
+  width: number,
+  height: number,
+  clipLimit: number,
+  gridX: number,
+  gridY: number
+): Uint8Array {
+  const gx = Math.max(2, gridX);
+  const gy = Math.max(2, gridY);
+  const tileW = width / gx;
+  const tileH = height / gy;
+
+  const luts = new Uint8Array(gx * gy * 256);
+
+  for (let ty = 0; ty < gy; ty++) {
+    const yStart = Math.floor(ty * tileH);
+    const yEnd = ty === gy - 1 ? height : Math.floor((ty + 1) * tileH);
+
+    for (let tx = 0; tx < gx; tx++) {
+      const xStart = Math.floor(tx * tileW);
+      const xEnd = tx === gx - 1 ? width : Math.floor((tx + 1) * tileW);
+
+      const hist = new Int32Array(256);
+      let count = 0;
+      for (let y = yStart; y < yEnd; y++) {
+        const rowOff = y * width;
+        for (let x = xStart; x < xEnd; x++) {
+          hist[lPlane[rowOff + x]]++;
+          count++;
+        }
+      }
+
+      if (count === 0) continue;
+
+      const clipVal = Math.max(1, Math.round((clipLimit * count) / 256));
+      let excess = 0;
+      for (let b = 0; b < 256; b++) {
+        if (hist[b] > clipVal) {
+          excess += hist[b] - clipVal;
+          hist[b] = clipVal;
+        }
+      }
+
+      const avgInc = Math.floor(excess / 256);
+      const rem = excess % 256;
+      for (let b = 0; b < 256; b++) {
+        hist[b] += avgInc + (b < rem ? 1 : 0);
+      }
+
+      const lutOffset = (ty * gx + tx) * 256;
+      let cdf = 0;
+      const scale = 255 / count;
+      for (let b = 0; b < 256; b++) {
+        cdf += hist[b];
+        luts[lutOffset + b] = Math.min(255, Math.round(cdf * scale));
+      }
+    }
+  }
+
+  const out = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const fy = (y + 0.5) / tileH - 0.5;
+    const ty0 = Math.max(0, Math.min(gy - 1, Math.floor(fy)));
+    const ty1 = Math.min(gy - 1, ty0 + 1);
+    const wy = fy <= 0 ? 0 : fy >= gy - 1 ? 0 : fy - ty0;
+    const rowOff = y * width;
+
+    for (let x = 0; x < width; x++) {
+      const fx = (x + 0.5) / tileW - 0.5;
+      const tx0 = Math.max(0, Math.min(gx - 1, Math.floor(fx)));
+      const tx1 = Math.min(gx - 1, tx0 + 1);
+      const wx = fx <= 0 ? 0 : fx >= gx - 1 ? 0 : fx - tx0;
+
+      const val = lPlane[rowOff + x];
+      const v00 = luts[(ty0 * gx + tx0) * 256 + val];
+      const v10 = luts[(ty0 * gx + tx1) * 256 + val];
+      const v01 = luts[(ty1 * gx + tx0) * 256 + val];
+      const v11 = luts[(ty1 * gx + tx1) * 256 + val];
+
+      const top = v00 + (v10 - v00) * wx;
+      const bot = v01 + (v11 - v01) * wx;
+      out[rowOff + x] = Math.min(255, Math.max(0, Math.round(top + (bot - top) * wy)));
+    }
+  }
+
+  return out;
+}
+
 export class AccidentDetectorEngine {
   private session: ort.InferenceSession | null = null;
   private classNames: Record<number, string> = { ...COCO_CLASSES };
@@ -235,17 +417,14 @@ export class AccidentDetectorEngine {
   private prepCtx: CanvasRenderingContext2D;
   private inputBuffer: Float32Array;
 
-  private motionCanvas: HTMLCanvasElement;
-  private motionCtx: CanvasRenderingContext2D;
-  private motionHistory: Uint8Array[] = [];
-
+  private grayHistory: Uint8Array[] = [];
   private vehicleTracks: TrackedVehicle[] = [];
+  private activeTracks: LimbadV8_1Track[] = [];
   private nextVehicleTrackId = 1;
-  private nextAccidentTrackId = 1;
-  private activeAccidentTracks: AccidentTrack[] = [];
+  private nextTrackId = 1;
   private frameIndex = 0;
-  private rejectedStaticCandidates = 0;
-  private peakMotionScore = 0;
+  private rejectedStationaryCandidates = 0;
+  private rejectedTurningOrCruiseCandidates = 0;
 
   constructor() {
     this.prepCanvas = document.createElement('canvas');
@@ -257,30 +436,65 @@ export class AccidentDetectorEngine {
     }
     this.prepCtx = ctx;
     this.inputBuffer = new Float32Array(3 * 640 * 640);
-
-    this.motionCanvas = document.createElement('canvas');
-    this.motionCanvas.width = MOTION_W;
-    this.motionCanvas.height = MOTION_H;
-    const mCtx = this.motionCanvas.getContext('2d', { willReadFrequently: true });
-    if (!mCtx) {
-      throw new Error('Failed to create 2D motion canvas.');
-    }
-    this.motionCtx = mCtx;
   }
 
   public resetTracker(): void {
     this.vehicleTracks = [];
+    this.activeTracks = [];
+    this.grayHistory = [];
     this.nextVehicleTrackId = 1;
-    this.nextAccidentTrackId = 1;
-    this.activeAccidentTracks = [];
-    this.motionHistory = [];
+    this.nextTrackId = 1;
     this.frameIndex = 0;
-    this.rejectedStaticCandidates = 0;
-    this.peakMotionScore = 0;
+    this.rejectedStationaryCandidates = 0;
+    this.rejectedTurningOrCruiseCandidates = 0;
   }
 
   public isReady(): boolean {
     return this.session !== null;
+  }
+
+  private async streamResponseWithProgress(
+    response: Response,
+    label: string,
+    onStatus: (status: ModelStatus) => void
+  ): Promise<Uint8Array> {
+    const totalBytes = Number(response.headers.get('content-length') || 0);
+    const reader = response.body?.getReader();
+
+    if (!reader) {
+      const buf = await response.arrayBuffer();
+      return new Uint8Array(buf);
+    }
+
+    const chunks: Uint8Array[] = [];
+    let loadedBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loadedBytes += value.byteLength;
+        const percent =
+          totalBytes > 0 ? Math.min(95, Math.round((loadedBytes / totalBytes) * 100)) : 50;
+        const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+        const totalMb =
+          totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : ' MB';
+        onStatus({
+          state: 'loading',
+          progressText: `${label} (${loadedMb}${totalMb})`,
+          percent,
+        });
+      }
+    }
+
+    const merged = new Uint8Array(loadedBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
   }
 
   public async loadModelFromUrl(
@@ -288,7 +502,11 @@ export class AccidentDetectorEngine {
     onStatus: (status: ModelStatus) => void
   ): Promise<void> {
     try {
-      onStatus({ state: 'loading', progressText: 'Loading Model...', percent: 5 });
+      onStatus({
+        state: 'loading',
+        progressText: 'Importing model from Hugging Face...',
+        percent: 5,
+      });
       let arrayBuffer: ArrayBuffer | null = null;
 
       if ('caches' in window) {
@@ -298,7 +516,7 @@ export class AccidentDetectorEngine {
           if (cachedResponse) {
             onStatus({
               state: 'loading',
-              progressText: 'Loading Model from browser cache...',
+              progressText: 'Loading Hugging Face model from browser cache...',
               percent: 90,
             });
             arrayBuffer = await cachedResponse.arrayBuffer();
@@ -309,59 +527,55 @@ export class AccidentDetectorEngine {
       }
 
       if (!arrayBuffer) {
-        const response = await fetch(url, { mode: 'cors' });
-        if (!response.ok) {
-          throw new Error(`CORS / Load Error (HTTP ${response.status}) - Upload .onnx manually`);
+        let mergedBytes: Uint8Array | null = null;
+
+        try {
+          const directResp = await fetch(url, { mode: 'cors' });
+          if (directResp.ok) {
+            mergedBytes = await this.streamResponseWithProgress(
+              directResp,
+              'Importing Hugging Face model...',
+              onStatus
+            );
+          }
+        } catch {
+          mergedBytes = null;
         }
 
-        const totalBytes = Number(response.headers.get('content-length') || 0);
-        const reader = response.body?.getReader();
-
-        if (reader) {
-          const chunks: Uint8Array[] = [];
-          let loadedBytes = 0;
-
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              chunks.push(value);
-              loadedBytes += value.byteLength;
-              const percent =
-                totalBytes > 0 ? Math.min(95, Math.round((loadedBytes / totalBytes) * 100)) : 50;
-              const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
-              const totalMb = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : ' MB';
-              onStatus({
-                state: 'loading',
-                progressText: `Loading Model... (${loadedMb}${totalMb})`,
-                percent,
-              });
-            }
+        if (!mergedBytes) {
+          onStatus({
+            state: 'loading',
+            progressText: 'Importing Hugging Face model via server relay...',
+            percent: 12,
+          });
+          const relayResp = await fetch(HF_PROXY_MODEL_URL);
+          if (!relayResp.ok) {
+            throw new Error(`Hugging Face model error (HTTP ${relayResp.status})`);
           }
+          mergedBytes = await this.streamResponseWithProgress(
+            relayResp,
+            'Importing Hugging Face model...',
+            onStatus
+          );
+        }
 
-          const merged = new Uint8Array(loadedBytes);
-          let offset = 0;
-          for (const chunk of chunks) {
-            merged.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-          arrayBuffer = merged.buffer;
+        arrayBuffer = mergedBytes.buffer.slice(
+          mergedBytes.byteOffset,
+          mergedBytes.byteOffset + mergedBytes.byteLength
+        ) as ArrayBuffer;
 
-          if ('caches' in window) {
-            try {
-              const cache = await caches.open(CACHE_NAME);
-              await cache.put(
-                url,
-                new Response(merged, {
-                  headers: { 'Content-Type': 'application/octet-stream' },
-                })
-              );
-            } catch {
-              // Ignore quota errors
-            }
+        if ('caches' in window) {
+          try {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(
+              url,
+              new Response(arrayBuffer, {
+                headers: { 'Content-Type': 'application/octet-stream' },
+              })
+            );
+          } catch {
+            // Ignore quota errors
           }
-        } else {
-          arrayBuffer = await response.arrayBuffer();
         }
       }
 
@@ -500,85 +714,188 @@ export class AccidentDetectorEngine {
     });
   }
 
-  private captureMotionFrame(video: HTMLVideoElement, historyLimit: number): void {
-    this.motionCtx.drawImage(video, 0, 0, MOTION_W, MOTION_H);
-    const rgba = this.motionCtx.getImageData(0, 0, MOTION_W, MOTION_H).data;
-    const luma = new Uint8Array(MOTION_W * MOTION_H);
-    for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
-      luma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+  /**
+   * LIMBAD v8.1 Adaptive Night Vision + Letterbox + 5x5 Blurred Gray History
+   */
+  private preprocessLightingAndLetterbox(
+    video: HTMLVideoElement,
+    vidW: number,
+    vidH: number,
+    config: DetectorConfig
+  ): {
+    ratio: number;
+    dw: number;
+    dh: number;
+    isNight: boolean;
+    meanLuma: number;
+  } {
+    const targetSize = this.inputSize;
+    const ratio = Math.min(targetSize / Math.max(1, vidH), targetSize / Math.max(1, vidW));
+    const newW = Math.max(1, Math.round(vidW * ratio));
+    const newH = Math.max(1, Math.round(vidH * ratio));
+    const dw = (targetSize - newW) / 2;
+    const dh = (targetSize - newH) / 2;
+    const padLeft = Math.max(0, Math.round(dw - 0.1));
+    const padTop = Math.max(0, Math.round(dh - 0.1));
+
+    this.prepCtx.fillStyle = 'rgb(114, 114, 114)';
+    this.prepCtx.fillRect(0, 0, targetSize, targetSize);
+    this.prepCtx.drawImage(video, padLeft, padTop, newW, newH);
+
+    const imageData = this.prepCtx.getImageData(0, 0, targetSize, targetSize).data;
+
+    const activeL = new Uint8Array(newW * newH);
+    let sumL = 0;
+
+    for (let y = 0; y < newH; y++) {
+      const canvasRow = (padTop + y) * targetSize;
+      const activeRow = y * newW;
+      for (let x = 0; x < newW; x++) {
+        const p = (canvasRow + padLeft + x) * 4;
+        const rLin = SRGB_TO_LIN_LUT[imageData[p]];
+        const gLin = SRGB_TO_LIN_LUT[imageData[p + 1]];
+        const bLin = SRGB_TO_LIN_LUT[imageData[p + 2]];
+        const yLin = 0.2126729 * rLin + 0.7151522 * gLin + 0.072175 * bLin;
+        const yIdx = Math.min(4095, Math.max(0, Math.round(yLin * 4095)));
+        const lVal = Y_TO_LAB_L_LUT[yIdx];
+        activeL[activeRow + x] = lVal;
+        sumL += lVal;
+      }
     }
-    this.motionHistory.push(luma);
-    const maxLen = Math.max(3, historyLimit);
-    while (this.motionHistory.length > maxLen) {
-      this.motionHistory.shift();
+
+    const meanLuma = sumL / Math.max(1, activeL.length);
+    const isNight = config.enableNightClahe && meanLuma < config.nightLumaThreshold;
+
+    if (isNight) {
+      const enhancedL = applyTileClahe(
+        activeL,
+        newW,
+        newH,
+        config.claheClipLimit,
+        config.claheGridSize[0],
+        config.claheGridSize[1]
+      );
+
+      for (let y = 0; y < newH; y++) {
+        const canvasRow = (padTop + y) * targetSize;
+        const activeRow = y * newW;
+        for (let x = 0; x < newW; x++) {
+          const idx = activeRow + x;
+          const oldL = activeL[idx];
+          const newL = enhancedL[idx];
+          if (newL !== oldL) {
+            const p = (canvasRow + padLeft + x) * 4;
+            if (oldL >= 8) {
+              const scale = Math.min(2.6, newL / oldL);
+              imageData[p] = Math.min(255, Math.round(imageData[p] * scale));
+              imageData[p + 1] = Math.min(255, Math.round(imageData[p + 1] * scale));
+              imageData[p + 2] = Math.min(255, Math.round(imageData[p + 2] * scale));
+            } else {
+              const lift = Math.round((newL - oldL) * 0.6);
+              imageData[p] = Math.min(255, imageData[p] + lift);
+              imageData[p + 1] = Math.min(255, imageData[p + 1] + lift);
+              imageData[p + 2] = Math.min(255, imageData[p + 2] + lift);
+            }
+          }
+        }
+      }
     }
+
+    const channelStride = targetSize * targetSize;
+    const inv255 = 1 / 255;
+    for (let i = 0, p = 0; i < channelStride; i++, p += 4) {
+      this.inputBuffer[i] = imageData[p] * inv255;
+      this.inputBuffer[channelStride + i] = imageData[p + 1] * inv255;
+      this.inputBuffer[2 * channelStride + i] = imageData[p + 2] * inv255;
+    }
+
+    // Build GRAY_W x GRAY_H blurred grayscale frame and append to rolling grayHistory
+    const rawGray = new Uint8Array(GRAY_W * GRAY_H);
+    for (let gy = 0; gy < GRAY_H; gy++) {
+      const srcY = Math.min(newH - 1, Math.floor(((gy + 0.5) * newH) / GRAY_H));
+      const canvasRow = (padTop + srcY) * targetSize;
+      const grayRow = gy * GRAY_W;
+      for (let gx = 0; gx < GRAY_W; gx++) {
+        const srcX = Math.min(newW - 1, Math.floor(((gx + 0.5) * newW) / GRAY_W));
+        const p = (canvasRow + padLeft + srcX) * 4;
+        rawGray[grayRow + gx] =
+          (imageData[p] * 77 + imageData[p + 1] * 150 + imageData[p + 2] * 29) >> 8;
+      }
+    }
+
+    const blurredGray = gaussianBlur5x5(rawGray, GRAY_W, GRAY_H);
+    const historyMaxLen = Math.max(15, Math.round(config.motionHistorySeconds * config.targetFps));
+    this.grayHistory.push(blurredGray);
+    while (this.grayHistory.length > historyMaxLen) {
+      this.grayHistory.shift();
+    }
+
+    return { ratio, dw, dh, isNight, meanLuma };
   }
 
   /**
-   * v7 2.5-Second Multi-Step Pre-Impact Motion Gate (_compute_roi_peak_motion):
-   * Expands ROI by 25% and inspects both consecutive frames and ~0.1s intervals across 2.5s history
-   * so night/smoky crashes that come to a full stop retain high pre-impact motion scores while parked cars stay < 1.2.
+   * LIMBAD v8.1 Core-Crop ROI Peak Motion (_compute_roi_peak_motion):
+   * Inspects inner 60% ROI across curr vs t-1 and t-round(fps*0.1) in grayHistory.
    */
   private computeRoiPeakMotion(
-    bboxXyxy: [number, number, number, number],
+    bbox: [number, number, number, number],
     vidW: number,
     vidH: number,
     fps: number
   ): number {
-    if (this.motionHistory.length < 2) {
-      return 999;
+    if (this.grayHistory.length < 2) {
+      return 0;
     }
 
-    const sx = MOTION_W / Math.max(1, vidW);
-    const sy = MOTION_H / Math.max(1, vidH);
-    const [x1, y1, x2, y2] = bboxXyxy;
-    const bw = Math.max(1, x2 - x1);
-    const bh = Math.max(1, y2 - y1);
+    const sx = GRAY_W / Math.max(1, vidW);
+    const sy = GRAY_H / Math.max(1, vidH);
+    const [x1, y1, x2, y2] = bbox;
+    const bw = x2 - x1;
+    const bh = y2 - y1;
 
-    const padX = bw * 0.25;
-    const padY = bh * 0.25;
+    let ix1 = Math.max(0, Math.floor((x1 + 0.2 * bw) * sx));
+    let iy1 = Math.max(0, Math.floor((y1 + 0.2 * bh) * sy));
+    let ix2 = Math.min(GRAY_W, Math.floor((x2 - 0.2 * bw) * sx));
+    let iy2 = Math.min(GRAY_H, Math.floor((y2 - 0.2 * bh) * sy));
 
-    const rx1 = Math.max(0, Math.floor((x1 - padX) * sx));
-    const ry1 = Math.max(0, Math.floor((y1 - padY) * sy));
-    const rx2 = Math.min(MOTION_W, Math.ceil((x2 + padX) * sx));
-    const ry2 = Math.min(MOTION_H, Math.ceil((y2 + padY) * sy));
+    if (ix2 - ix1 < 3 || iy2 - iy1 < 3) {
+      ix1 = Math.max(0, Math.floor(x1 * sx));
+      iy1 = Math.max(0, Math.floor(y1 * sy));
+      ix2 = Math.min(GRAY_W, Math.ceil(x2 * sx));
+      iy2 = Math.min(GRAY_H, Math.ceil(y2 * sy));
+      if (ix2 - ix1 < 2 || iy2 - iy1 < 2) {
+        return 0;
+      }
+    }
 
-    const rw = rx2 - rx1;
-    const rh = ry2 - ry1;
-    if (rw <= 0 || rh <= 0) return 0;
+    const curr = this.grayHistory[this.grayHistory.length - 1];
+    const step = Math.max(1, Math.round(fps * 0.1));
+    const compareIndices = [this.grayHistory.length - 2];
+    const stepIdx = this.grayHistory.length - 1 - step;
+    if (stepIdx >= 0 && stepIdx !== this.grayHistory.length - 2) {
+      compareIndices.push(stepIdx);
+    }
 
-    const pixelCount = rw * rh;
-    const step = Math.max(1, Math.round(fps / 10));
-    let peakDiff = 0;
+    const pixelCount = (ix2 - ix1) * (iy2 - iy1);
+    let maxScore = 0;
 
-    const measurePairMeanDiff = (a: Uint8Array, b: Uint8Array): number => {
+    for (const cmpIdx of compareIndices) {
+      const prev = this.grayHistory[cmpIdx];
       let sum = 0;
-      for (let y = ry1; y < ry2; y++) {
-        const rowOffset = y * MOTION_W;
-        for (let x = rx1; x < rx2; x++) {
-          const idx = rowOffset + x;
-          sum += Math.abs(b[idx] - a[idx]);
+      for (let y = iy1; y < iy2; y++) {
+        const rowOff = y * GRAY_W;
+        for (let x = ix1; x < ix2; x++) {
+          const idx = rowOff + x;
+          sum += Math.abs(curr[idx] - prev[idx]);
         }
       }
-      return sum / pixelCount;
-    };
-
-    for (let f = 1; f < this.motionHistory.length; f++) {
-      const curr = this.motionHistory[f];
-      const prevDiff = measurePairMeanDiff(this.motionHistory[f - 1], curr);
-      if (prevDiff > peakDiff) {
-        peakDiff = prevDiff;
-      }
-
-      if (f >= step) {
-        const stepDiff = measurePairMeanDiff(this.motionHistory[f - step], curr);
-        if (stepDiff > peakDiff) {
-          peakDiff = stepDiff;
-        }
+      const score = sum / Math.max(1, pixelCount);
+      if (score > maxScore) {
+        maxScore = score;
       }
     }
 
-    return peakDiff;
+    return maxScore;
   }
 
   public async runAccidentDetectorFrame(
@@ -594,19 +911,12 @@ export class AccidentDetectorEngine {
     const vidH = video.videoHeight || 360;
     const targetSize = this.inputSize;
 
-    const historyMaxLen = Math.max(15, Math.round(config.motionHistorySeconds * config.targetFps));
-    this.captureMotionFrame(video, historyMaxLen);
-
-    this.prepCtx.drawImage(video, 0, 0, targetSize, targetSize);
-    const imageData = this.prepCtx.getImageData(0, 0, targetSize, targetSize).data;
-
-    const channelStride = targetSize * targetSize;
-    const inv255 = 1 / 255;
-    for (let i = 0, p = 0; i < channelStride; i++, p += 4) {
-      this.inputBuffer[i] = imageData[p] * inv255;
-      this.inputBuffer[channelStride + i] = imageData[p + 1] * inv255;
-      this.inputBuffer[2 * channelStride + i] = imageData[p + 2] * inv255;
-    }
+    const { ratio, dw, dh, isNight, meanLuma } = this.preprocessLightingAndLetterbox(
+      video,
+      vidW,
+      vidH,
+      config
+    );
 
     const inputName = this.session.inputNames[0] || 'images';
     const inputTensor = new ort.Tensor('float32', this.inputBuffer, [1, 3, targetSize, targetSize]);
@@ -618,23 +928,26 @@ export class AccidentDetectorEngine {
       outputTensor,
       vidW,
       vidH,
+      ratio,
+      dw,
+      dh,
       config
     );
     (inputTensor as { dispose?: () => void }).dispose?.();
     for (const t of Object.values(outputs)) {
       (t as { dispose?: () => void }).dispose?.();
     }
-    const nmsDetections = nonMaxSuppression(detections, config.iouThreshold);
 
+    const nmsDetections = nonMaxSuppression(detections, config.iouThreshold);
     const timestampSec = video.currentTime;
     const currentFrame = this.frameIndex++;
 
-    const { confirmedBoxes, status, accidentTrigger } = this.evaluateV7Tracks(
+    const { confirmedBoxes, status, accidentTrigger } = this.evaluateV8_1Tracks(
       nmsDetections,
       timestampSec,
       vidW,
       vidH,
-      currentFrame,
+      isNight,
       config
     );
 
@@ -647,8 +960,10 @@ export class AccidentDetectorEngine {
       accidentDetected: status === 'Accident',
       accidentTrigger,
       highestRawConfidence,
-      peakMotionScore: this.peakMotionScore,
-      rejectedStaticCandidates: this.rejectedStaticCandidates,
+      isNight,
+      meanLuma: Math.round(meanLuma * 10) / 10,
+      rejectedStationaryCandidates: this.rejectedStationaryCandidates,
+      rejectedTurningOrCruiseCandidates: this.rejectedTurningOrCruiseCandidates,
       inferenceMs,
       timestampSec,
     };
@@ -658,6 +973,9 @@ export class AccidentDetectorEngine {
     tensor: ort.Tensor,
     vidW: number,
     vidH: number,
+    ratio: number,
+    dw: number,
+    dh: number,
     config: DetectorConfig
   ): { detections: RawDetection[]; highestRawConfidence: number } {
     const data = tensor.data as Float32Array;
@@ -669,11 +987,9 @@ export class AccidentDetectorEngine {
       return { detections, highestRawConfidence };
     }
 
-    const scaleX = vidW / this.inputSize;
-    const scaleY = vidH / this.inputSize;
-
-    // v7: use confTrack (0.20) for direct accident classes; keep vehicle fallback crisp down to 0.25
-    const minScore = this.hasDirectAccidentClass ? config.confTrack : Math.max(0.25, config.confTrack);
+    const minScore = this.hasDirectAccidentClass
+      ? config.confTrack
+      : Math.max(0.22, config.confTrack);
 
     const channels = dims[1];
     const numAnchors = dims[2];
@@ -684,6 +1000,7 @@ export class AccidentDetectorEngine {
 
     const classIdsToCheck = this.relevantClassIds;
     const checkCount = classIdsToCheck.length;
+    const invRatio = 1 / Math.max(1e-6, ratio);
 
     for (let i = 0; i < numAnchors; i++) {
       let bestClass = -1;
@@ -713,11 +1030,11 @@ export class AccidentDetectorEngine {
       const w = data[2 * numAnchors + i];
       const h = data[3 * numAnchors + i];
 
-      const x1 = Math.max(0, (cx - w / 2) * scaleX);
-      const y1 = Math.max(0, (cy - h / 2) * scaleY);
-      const x2 = Math.min(vidW, (cx + w / 2) * scaleX);
-      const y2 = Math.min(vidH, (cy + h / 2) * scaleY);
-      if (x2 - x1 < 4 || y2 - y1 < 4) continue;
+      const x1 = Math.max(0, (cx - w / 2 - dw) * invRatio);
+      const y1 = Math.max(0, (cy - h / 2 - dh) * invRatio);
+      const x2 = Math.min(vidW, (cx + w / 2 - dw) * invRatio);
+      const y2 = Math.min(vidH, (cy + h / 2 - dh) * invRatio);
+      if (x2 - x1 <= 8 || y2 - y1 <= 8) continue;
 
       detections.push({ x1, y1, x2, y2, confidence: bestScore, classId: bestClass, label });
     }
@@ -726,52 +1043,197 @@ export class AccidentDetectorEngine {
   }
 
   /**
-   * v7 Night/Smoke Recall Boost & 2.5s Pre-Impact Motion Gate:
-   * 1) Pre-Impact Motion Gate across 2.5s rolling history (rejects parked vehicles without dropping post-crash stops)
-   * 2) Calibrated Dual-Threshold Hysteresis (confTrigger 0.28 / confTrack 0.20 / consecutive 2)
-   * 3) Extended Grace-Period Coasting (maxMissedFrames 10) & EMA Bounding Box Smoothing
+   * LIMBAD v8.1 2-Stage Anti-False-Positive Gate (_evaluate_track_physics):
+   * Stage 1: Zero-Jitter Net Displacement + Real Speed + Core ROI Motion (NO visual override).
+   * Stage 2: Crash Kinematics Gate (IMPACT_DECEL | SPINOUT_KINK | FALLEN_COLLAPSE | VEHICLE_COLLISION_IOU).
    */
-  private evaluateV7Tracks(
+  private evaluateTrackPhysics(
+    track: LimbadV8_1Track,
+    allTracks: LimbadV8_1Track[],
+    diagLen: number,
+    roiMotion: number,
+    isNight: boolean,
+    config: DetectorConfig
+  ): { passed: boolean; reason: string } {
+    const reqConf = track.isConfirmed
+      ? config.confTrack
+      : isNight
+        ? config.confTriggerNight
+        : config.confTriggerDay;
+
+    if (track.conf < reqConf) {
+      return { passed: false, reason: 'LOW_CONF' };
+    }
+
+    const pts = track.trajHistory;
+    if (pts.length < 3) {
+      return { passed: false, reason: 'WARMUP_TRACK' };
+    }
+
+    // --- STAGE 1: ANTI-STATIONARY (Net Displacement & Real Speed) ---
+    if (config.enableMotionGate) {
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      const netDispDiag = Math.hypot(last.cx - first.cx, last.cy - first.cy) / Math.max(1, diagLen);
+
+      const stepSpeeds: number[] = [];
+      for (let i = 0; i < pts.length; i++) {
+        for (let j = i + 1; j < pts.length; j++) {
+          const dt = pts[j].t - pts[i].t;
+          if (dt >= 0.2) {
+            const dNorm =
+              Math.hypot(pts[j].cx - pts[i].cx, pts[j].cy - pts[i].cy) / Math.max(1, diagLen);
+            stepSpeeds.push(dNorm / dt);
+            break;
+          }
+        }
+      }
+
+      const peakSpeed = stepSpeeds.length > 0 ? Math.max(...stepSpeeds) : 0;
+      track.peakSpeed = Math.round(peakSpeed * 10000) / 10000;
+      track.netDisp = Math.round(netDispDiag * 10000) / 10000;
+
+      if (
+        netDispDiag < config.minNetDisplacementDiag ||
+        peakSpeed < config.minPreImpactSpeedDiag ||
+        roiMotion < config.minRoiPixelMotion
+      ) {
+        return { passed: false, reason: 'REJECTED_STATIONARY' };
+      }
+    }
+
+    // --- STAGE 2: CRASH KINEMATICS (Reject Smooth Turns & Normal Cruising) ---
+    if (!config.enableCrashKinematicsGate) {
+      return { passed: true, reason: 'MOTION_VERIFIED' };
+    }
+
+    if (track.isConfirmed) {
+      return { passed: true, reason: track.crashReason || 'CONFIRMED_LOCKED' };
+    }
+
+    const segSpeeds: number[] = [];
+    const headings: Array<{ t: number; deg: number }> = [];
+
+    for (let i = 1; i < pts.length; i++) {
+      const dt = Math.max(1e-3, pts[i].t - pts[i - 1].t);
+      const dx = pts[i].cx - pts[i - 1].cx;
+      const dy = pts[i].cy - pts[i - 1].cy;
+      const dist = Math.hypot(dx, dy);
+      const spd = dist / Math.max(1, diagLen) / dt;
+      segSpeeds.push(spd);
+      if (dist > 2.0) {
+        headings.push({ t: pts[i].t, deg: (Math.atan2(dy, dx) * 180) / Math.PI });
+      }
+    }
+
+    const preSpeed =
+      segSpeeds.length >= 3
+        ? percentile(segSpeeds.slice(0, -1), 85)
+        : (segSpeeds[0] ?? 0);
+    const postSpeed =
+      segSpeeds.length >= 2
+        ? mean(segSpeeds.slice(-2))
+        : (segSpeeds[segSpeeds.length - 1] ?? 0);
+    const speedDropRatio = preSpeed > 0 ? (preSpeed - postSpeed) / Math.max(1e-5, preSpeed) : 0;
+
+    // Signature A: Impact Deceleration
+    const hasImpactDecel =
+      preSpeed >= config.minPreImpactSpeedDiag &&
+      speedDropRatio >= config.minImpactSpeedDropRatio;
+
+    // Signature B: Abrupt Trajectory Kink / Spin-Out
+    let maxKinkDeg = 0;
+    for (let i = 1; i < headings.length; i++) {
+      if (headings[i].t - headings[i - 1].t <= 0.5) {
+        const rawDiff = headings[i].deg - headings[i - 1].deg;
+        const wrapped = (((rawDiff + 180) % 360) + 360) % 360 - 180;
+        const absDiff = Math.abs(wrapped);
+        if (absDiff > maxKinkDeg) {
+          maxKinkDeg = absDiff;
+        }
+      }
+    }
+    const hasSpinout = maxKinkDeg >= config.minSpinoutAngleDeg && speedDropRatio >= 0.3;
+
+    // Signature C: Fallen Rider / Aspect-Ratio Collapse
+    const arList = pts.map((p) => p.bw / Math.max(1, p.bh));
+    const firstHalf = arList.slice(0, Math.max(1, Math.floor(arList.length / 2)));
+    const initialAr = median(firstHalf);
+    const recentAr = mean(arList.slice(-2));
+    const arJump = recentAr / Math.max(1e-4, initialAr);
+    const hasFallenCollapse =
+      arJump >= config.minAspectRatioCollapse && speedDropRatio >= 0.25;
+
+    // Signature D: Multi-Vehicle Convergence / Overlap
+    let hasCollisionOverlap = false;
+    for (const other of allTracks) {
+      if (other.id === track.id) continue;
+      if (computeIoUArr(track.bbox, other.bbox) >= config.minVehicleOverlapIou) {
+        hasCollisionOverlap = true;
+        break;
+      }
+    }
+
+    if (hasImpactDecel) {
+      return { passed: true, reason: `IMPACT_DECEL (drop=${Math.round(speedDropRatio * 100)}%)` };
+    }
+    if (hasSpinout) {
+      return { passed: true, reason: `SPINOUT_KINK (${Math.round(maxKinkDeg)}deg)` };
+    }
+    if (hasFallenCollapse) {
+      return { passed: true, reason: `FALLEN_COLLAPSE (ARx${arJump.toFixed(2)})` };
+    }
+    if (hasCollisionOverlap) {
+      return { passed: true, reason: 'VEHICLE_COLLISION_IOU' };
+    }
+
+    return { passed: false, reason: 'REJECTED_SMOOTH_TURN_OR_CRUISE' };
+  }
+
+  /**
+   * LIMBAD v8.1 Track Matching + 2-Stage Physics Filtering
+   */
+  private evaluateV8_1Tracks(
     detections: RawDetection[],
     timestampSec: number,
     vidW: number,
     vidH: number,
-    currentFrame: number,
+    isNight: boolean,
     config: DetectorConfig
   ): {
     confirmedBoxes: BoundingBox[];
     status: DetectionStatusLevel;
     accidentTrigger: AccidentTrigger | null;
   } {
-    const rawAccidentCandidates: Array<{
-      bboxXyxy: [number, number, number, number];
-      className: string;
-      confidence: number;
+    const diagLen = Math.hypot(vidW, vidH);
+    const historyMaxLen = Math.max(15, Math.round(config.motionHistorySeconds * config.targetFps));
+
+    const rawDets: Array<{
+      xyxy: [number, number, number, number];
+      clsName: string;
       classId: number;
-      reason: string;
+      conf: number;
       involvedLabels: string[];
     }> = [];
 
     if (this.hasDirectAccidentClass) {
       for (const det of detections) {
-        rawAccidentCandidates.push({
-          bboxXyxy: [
+        rawDets.push({
+          xyxy: [
             Math.round(det.x1 * 100) / 100,
             Math.round(det.y1 * 100) / 100,
             Math.round(det.x2 * 100) / 100,
             Math.round(det.y2 * 100) / 100,
           ],
-          className: det.label,
-          confidence: det.confidence,
+          clsName: det.label,
           classId: det.classId,
-          reason: `Accident (${det.label}) ${(det.confidence * 100).toFixed(1)}%`,
+          conf: det.confidence,
           involvedLabels: [formatClassLabel(det.label)],
         });
       }
     } else {
-      const matchedTrackIds = new Set<number>();
+      const matchedVehicleIds = new Set<number>();
       const assigned: Array<{ det: RawDetection; track: TrackedVehicle }> = [];
-      const frameDiag = Math.hypot(vidW, vidH);
 
       for (const det of detections) {
         const cx = (det.x1 + det.x2) / 2;
@@ -780,11 +1242,11 @@ export class AccidentDetectorEngine {
         let bestScore = 0;
 
         for (const track of this.vehicleTracks) {
-          if (matchedTrackIds.has(track.trackId)) continue;
+          if (matchedVehicleIds.has(track.trackId)) continue;
           if (track.label !== det.label) continue;
 
           const iou = computeIoU(det, track);
-          const distNorm = Math.hypot(cx - track.cx, cy - track.cy) / Math.max(1, frameDiag);
+          const distNorm = Math.hypot(cx - track.cx, cy - track.cy) / Math.max(1, diagLen);
           const matchScore = iou * 0.7 + Math.max(0, 1 - distNorm * 8) * 0.3;
 
           if ((iou > 0.12 || distNorm < 0.08) && matchScore > bestScore) {
@@ -794,7 +1256,7 @@ export class AccidentDetectorEngine {
         }
 
         if (bestTrack) {
-          matchedTrackIds.add(bestTrack.trackId);
+          matchedVehicleIds.add(bestTrack.trackId);
           const dt = Math.max(0.05, Math.abs(timestampSec - bestTrack.lastTimestampSec));
           const distMoved = Math.hypot(cx - bestTrack.cx, cy - bestTrack.cy);
           const instantSpeed = distMoved / dt;
@@ -830,13 +1292,13 @@ export class AccidentDetectorEngine {
             confidence: det.confidence,
           };
           this.vehicleTracks.push(newTrack);
-          matchedTrackIds.add(newTrack.trackId);
+          matchedVehicleIds.add(newTrack.trackId);
           assigned.push({ det, track: newTrack });
         }
       }
 
       for (const track of this.vehicleTracks) {
-        if (!matchedTrackIds.has(track.trackId)) {
+        if (!matchedVehicleIds.has(track.trackId)) {
           track.missedFrames += 1;
         }
       }
@@ -851,7 +1313,7 @@ export class AccidentDetectorEngine {
           if (!aIsVehicle && !bIsVehicle) continue;
 
           const pairIou = computeIoU(a.det, b.det);
-          if (pairIou < 0.18) continue;
+          if (pairIou < config.minVehicleOverlapIou) continue;
 
           const aDecel =
             a.track.prevSpeedPxPerSec > 24 &&
@@ -860,12 +1322,12 @@ export class AccidentDetectorEngine {
             b.track.prevSpeedPxPerSec > 24 &&
             b.track.speedPxPerSec < b.track.prevSpeedPxPerSec * 0.65;
           const hasKineticMotion =
-            a.track.speedPxPerSec > 15 ||
-            b.track.speedPxPerSec > 15 ||
-            a.track.prevSpeedPxPerSec > 15 ||
-            b.track.prevSpeedPxPerSec > 15;
+            a.track.speedPxPerSec > 18 ||
+            b.track.speedPxPerSec > 18 ||
+            a.track.prevSpeedPxPerSec > 18 ||
+            b.track.prevSpeedPxPerSec > 18;
 
-          if (!hasKineticMotion && !aDecel && !bDecel && pairIou < 0.30) continue;
+          if (!hasKineticMotion && !aDecel && !bDecel && pairIou < 0.28) continue;
 
           const impactConfidence = Math.min(
             0.98,
@@ -881,14 +1343,13 @@ export class AccidentDetectorEngine {
             const uy2 = Math.round(Math.max(a.det.y2, b.det.y2) * 100) / 100;
             const labelA = `${formatClassLabel(a.det.label)} #${a.track.trackId}`;
             const labelB = `${formatClassLabel(b.det.label)} #${b.track.trackId}`;
-            const severityClass = pairIou >= 0.30 ? 'severe' : 'accident';
+            const severityClass = pairIou >= 0.3 ? 'severe' : 'moderate';
 
-            rawAccidentCandidates.push({
-              bboxXyxy: [ux1, uy1, ux2, uy2],
-              className: severityClass,
-              confidence: impactConfidence,
+            rawDets.push({
+              xyxy: [ux1, uy1, ux2, uy2],
+              clsName: severityClass,
               classId: a.det.classId,
-              reason: `Accident (${severityClass}) ${(impactConfidence * 100).toFixed(1)}%`,
+              conf: impactConfidence,
               involvedLabels: [labelA, labelB],
             });
           }
@@ -896,146 +1357,112 @@ export class AccidentDetectorEngine {
       }
     }
 
-    const sortedDets = [...rawAccidentCandidates].sort((a, b) => b.confidence - a.confidence);
-    const updatedTracks: AccidentTrack[] = [];
-    const confirmedTracks: AccidentTrack[] = [];
-    const usedIndices = new Set<number>();
-    const maxStaticFrames = Math.round(config.maxStaticTrackSeconds * config.targetFps);
-    const warmupFrames = Math.max(4, Math.round(0.6 * config.targetFps));
+    const matchedTrkIndices = new Set<number>();
+    const matchedDetIndices = new Set<number>();
+    const pairs: Array<{ iou: number; ti: number; di: number }> = [];
 
-    for (const det of sortedDets) {
-      let bestIou = 0;
-      let bestIdx = -1;
+    for (let ti = 0; ti < this.activeTracks.length; ti++) {
+      for (let di = 0; di < rawDets.length; di++) {
+        const iou = computeIoUArr(this.activeTracks[ti].bbox, rawDets[di].xyxy);
+        if (iou >= config.persistenceIouMin) {
+          pairs.push({ iou, ti, di });
+        }
+      }
+    }
+    pairs.sort((a, b) => b.iou - a.iou);
 
-      for (let idx = 0; idx < this.activeAccidentTracks.length; idx++) {
-        if (usedIndices.has(idx)) continue;
-        const iouVal = computeIoUArr(det.bboxXyxy, this.activeAccidentTracks[idx].bboxXyxy);
-        if (iouVal >= config.persistenceIoUMin && iouVal > bestIou) {
-          bestIou = iouVal;
-          bestIdx = idx;
+    const alpha = config.bboxSmoothingAlpha;
+    for (const { ti, di } of pairs) {
+      if (matchedTrkIndices.has(ti) || matchedDetIndices.has(di)) continue;
+      matchedTrkIndices.add(ti);
+      matchedDetIndices.add(di);
+
+      const trk = this.activeTracks[ti];
+      const det = rawDets[di];
+      trk.bbox = smoothBbox(trk.bbox, det.xyxy, alpha);
+      trk.clsName = det.clsName;
+      trk.classId = det.classId;
+      trk.conf = det.conf;
+      trk.involvedLabels = det.involvedLabels;
+      trk.missed = 0;
+    }
+
+    for (let di = 0; di < rawDets.length; di++) {
+      if (!matchedDetIndices.has(di)) {
+        const det = rawDets[di];
+        this.activeTracks.push({
+          id: this.nextTrackId++,
+          bbox: [...det.xyxy],
+          clsName: det.clsName,
+          classId: det.classId,
+          conf: det.conf,
+          streak: 0,
+          missed: 0,
+          isConfirmed: false,
+          statusTag: 'WARMUP_TRACK',
+          crashReason: '',
+          peakSpeed: 0,
+          netDisp: 0,
+          trajHistory: [],
+          involvedLabels: det.involvedLabels,
+        });
+      }
+    }
+
+    const survivingTracks: LimbadV8_1Track[] = [];
+    for (let ti = 0; ti < this.activeTracks.length; ti++) {
+      const trk = this.activeTracks[ti];
+      if (!matchedTrkIndices.has(ti)) {
+        trk.missed += 1;
+        if (trk.missed > config.maxMissedFrames) {
+          continue;
         }
       }
 
-      if (bestIdx !== -1) {
-        usedIndices.add(bestIdx);
-        const prevTrk = this.activeAccidentTracks[bestIdx];
-        const smoothedBox = smoothBbox(prevTrk.bboxXyxy, det.bboxXyxy, config.bboxSmoothingAlpha);
-        const wasConfirmed = prevTrk.confirmed;
+      const [x1, y1, x2, y2] = trk.bbox;
+      const cx = 0.5 * (x1 + x2);
+      const cy = 0.5 * (y1 + y2);
+      const bw = Math.max(1, x2 - x1);
+      const bh = Math.max(1, y2 - y1);
 
-        const hits =
-          det.confidence >= config.confTrigger || wasConfirmed ? prevTrk.hits + 1 : prevTrk.hits;
+      trk.trajHistory.push({ t: timestampSec, cx, cy, bw, bh });
+      while (trk.trajHistory.length > historyMaxLen) {
+        trk.trajHistory.shift();
+      }
 
-        let motionValidated = prevTrk.motionValidated;
-        if (!motionValidated) {
-          const peakMotion = this.computeRoiPeakMotion(smoothedBox, vidW, vidH, config.targetFps);
-          if (peakMotion > this.peakMotionScore && peakMotion < 900) {
-            this.peakMotionScore = Math.round(peakMotion * 100) / 100;
-          }
-          const isWarmupBypass =
-            currentFrame < warmupFrames &&
-            det.confidence >= config.highConfStaticBypass;
-          motionValidated =
-            !config.enableMotionGate ||
-            peakMotion >= config.minImpactMotionScore ||
-            isWarmupBypass;
-          if (!motionValidated) {
-            this.rejectedStaticCandidates += 1;
-          }
-        }
+      const roiMotion = this.computeRoiPeakMotion(trk.bbox, vidW, vidH, config.targetFps);
+      const { passed, reason } = this.evaluateTrackPhysics(
+        trk,
+        this.activeTracks,
+        diagLen,
+        roiMotion,
+        isNight,
+        config
+      );
+      trk.statusTag = reason;
 
-        const boxShift = Math.max(
-          Math.abs(prevTrk.bboxXyxy[0] - det.bboxXyxy[0]),
-          Math.abs(prevTrk.bboxXyxy[1] - det.bboxXyxy[1]),
-          Math.abs(prevTrk.bboxXyxy[2] - det.bboxXyxy[2]),
-          Math.abs(prevTrk.bboxXyxy[3] - det.bboxXyxy[3])
-        );
-        const staticFrames = boxShift < 1.5 ? prevTrk.staticFrames + 1 : 0;
-        if (staticFrames > maxStaticFrames) {
-          continue;
-        }
-
-        const isConfirmed =
-          (wasConfirmed || hits >= config.consecutiveFramesRequired) && motionValidated;
-
-        const trackEntry: AccidentTrack = {
-          trackId: prevTrk.trackId,
-          bboxXyxy: smoothedBox,
-          className: det.confidence >= config.confTrigger ? det.className : prevTrk.className,
-          confidence: Math.round(Math.max(det.confidence, prevTrk.confidence * 0.95) * 10000) / 10000,
-          classId: det.classId,
-          hits,
-          missedFrames: 0,
-          staticFrames,
-          motionValidated,
-          confirmed: isConfirmed,
-          reason: det.reason,
-          involvedLabels: det.involvedLabels,
-        };
-        updatedTracks.push(trackEntry);
-        if (isConfirmed) {
-          confirmedTracks.push(trackEntry);
+      if (passed) {
+        trk.streak += 1;
+        if (trk.streak >= config.consecutiveFramesRequired) {
+          trk.isConfirmed = true;
+          trk.crashReason = reason;
         }
       } else {
-        if (det.confidence < config.confTrigger) {
-          continue;
-        }
-
-        const peakMotion = this.computeRoiPeakMotion(det.bboxXyxy, vidW, vidH, config.targetFps);
-        if (peakMotion > this.peakMotionScore && peakMotion < 900) {
-          this.peakMotionScore = Math.round(peakMotion * 100) / 100;
-        }
-        const isWarmupBypass =
-          currentFrame < warmupFrames &&
-          det.confidence >= config.highConfStaticBypass;
-        const motionValidated =
-          !config.enableMotionGate ||
-          peakMotion >= config.minImpactMotionScore ||
-          isWarmupBypass;
-
-        if (!motionValidated) {
-          this.rejectedStaticCandidates += 1;
-          continue;
-        }
-
-        const isConfirmed = 1 >= config.consecutiveFramesRequired && motionValidated;
-        const trackEntry: AccidentTrack = {
-          trackId: this.nextAccidentTrackId++,
-          bboxXyxy: det.bboxXyxy,
-          className: det.className,
-          confidence: det.confidence,
-          classId: det.classId,
-          hits: 1,
-          missedFrames: 0,
-          staticFrames: 0,
-          motionValidated,
-          confirmed: isConfirmed,
-          reason: det.reason,
-          involvedLabels: det.involvedLabels,
-        };
-        updatedTracks.push(trackEntry);
-        if (isConfirmed) {
-          confirmedTracks.push(trackEntry);
+        trk.streak = Math.max(0, trk.streak - 1);
+        if (reason === 'REJECTED_STATIONARY') {
+          this.rejectedStationaryCandidates += 1;
+        } else if (reason === 'REJECTED_SMOOTH_TURN_OR_CRUISE') {
+          this.rejectedTurningOrCruiseCandidates += 1;
         }
       }
+
+      survivingTracks.push(trk);
     }
 
-    for (let idx = 0; idx < this.activeAccidentTracks.length; idx++) {
-      if (usedIndices.has(idx)) continue;
-      const trk = this.activeAccidentTracks[idx];
-      const missed = trk.missedFrames + 1;
-      if (trk.confirmed && missed <= config.maxMissedFrames) {
-        const coasted: AccidentTrack = {
-          ...trk,
-          missedFrames: missed,
-        };
-        updatedTracks.push(coasted);
-        confirmedTracks.push(coasted);
-      }
-    }
+    this.activeTracks = survivingTracks;
 
-    this.activeAccidentTracks = updatedTracks;
-
-    if (confirmedTracks.length === 0) {
+    const confirmedNow = this.activeTracks.filter((t) => t.isConfirmed);
+    if (confirmedNow.length === 0) {
       return {
         confirmedBoxes: [],
         status: 'Normal',
@@ -1043,36 +1470,34 @@ export class AccidentDetectorEngine {
       };
     }
 
-    const bestDet = confirmedTracks.reduce((best, cur) =>
-      cur.confidence > best.confidence ? cur : best
-    );
+    const bestTrk = confirmedNow.reduce((best, cur) => (cur.conf > best.conf ? cur : best));
 
-    const confirmedBoxes: BoundingBox[] = confirmedTracks.map((cand) => ({
-      id: `acc-${cand.trackId}`,
-      trackId: cand.trackId,
-      x1: cand.bboxXyxy[0],
-      y1: cand.bboxXyxy[1],
-      x2: cand.bboxXyxy[2],
-      y2: cand.bboxXyxy[3],
-      confidence: cand.confidence,
-      classId: cand.classId,
-      label: cand.className,
+    const confirmedBoxes: BoundingBox[] = confirmedNow.map((trk) => ({
+      id: `acc-${trk.id}`,
+      trackId: trk.id,
+      x1: trk.bbox[0],
+      y1: trk.bbox[1],
+      x2: trk.bbox[2],
+      y2: trk.bbox[3],
+      confidence: trk.conf,
+      classId: trk.classId,
+      label: trk.clsName,
       isAccidentInvolved: true,
       isDirectAccidentClass: true,
     }));
 
     const trigger: AccidentTrigger = {
-      className: bestDet.className,
-      confidence: bestDet.confidence,
-      reason: bestDet.reason,
-      bboxXyxy: bestDet.bboxXyxy,
+      className: bestTrk.clsName,
+      confidence: bestTrk.conf,
+      reason: bestTrk.crashReason || `Accident (${bestTrk.clsName}) ${(bestTrk.conf * 100).toFixed(1)}%`,
+      bboxXyxy: bestTrk.bbox,
       collisionBox: {
-        x1: bestDet.bboxXyxy[0],
-        y1: bestDet.bboxXyxy[1],
-        x2: bestDet.bboxXyxy[2],
-        y2: bestDet.bboxXyxy[3],
+        x1: bestTrk.bbox[0],
+        y1: bestTrk.bbox[1],
+        x2: bestTrk.bbox[2],
+        y2: bestTrk.bbox[3],
       },
-      involvedLabels: bestDet.involvedLabels,
+      involvedLabels: bestTrk.involvedLabels,
     };
 
     return {
@@ -1089,7 +1514,7 @@ export function drawDetectionsOnCanvas(
   height: number,
   confirmedBoxes: BoundingBox[],
   status: DetectionStatusLevel,
-  cameraLocation = 'CCTV-01 - Jl. Sudirman KM 4.2',
+  cameraLocation = 'CCTV Traffic Node 01',
   frameIndex = 0
 ): void {
   ctx.clearRect(0, 0, width, height);
