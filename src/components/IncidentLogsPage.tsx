@@ -8,6 +8,10 @@ interface VideoIncidentGroup {
   latestAt: string;
 }
 
+function stripVideoExtension(name: string): string {
+  return name.replace(/\.(mp4|avi|mov|webm|mkv|m4v)$/i, '');
+}
+
 type PendingDeleteAction =
   | { type: 'clear_all' }
   | { type: 'delete_camera'; videoName: string }
@@ -171,7 +175,7 @@ export function IncidentLogsPage({
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-xs font-semibold text-slate-100">
-                          {group.videoName}
+                          {stripVideoExtension(group.videoName)}
                         </span>
                         <span
                           className={`font-mono text-[11px] tabular-nums shrink-0 ${
@@ -197,7 +201,7 @@ export function IncidentLogsPage({
               <div className="flex items-center gap-2 min-w-0">
                 <Film className="h-4 w-4 text-red-400 shrink-0" />
                 <h2 className="truncate text-base font-semibold text-slate-100">
-                  {selectedGroup.videoName}
+                  {stripVideoExtension(selectedGroup.videoName)}
                 </h2>
               </div>
 
